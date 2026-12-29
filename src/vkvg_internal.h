@@ -141,7 +141,13 @@ static inline uint64_t fnv1a_64_str(const char *const restrict str) {
 // width of the stencil buffer will determine the number of context saving/restore layers
 // the two first bits of the stencil are the FILL and the CLIP bits, all other bits are
 // used to store clipping bit on context saving. 8 bit stencil will allow 6 save/restore layer
+#ifndef FB_COLOR_FORMAT
+#ifdef VKVG_FP16
+#define FB_COLOR_FORMAT VK_FORMAT_R16G16B16A16_SFLOAT
+#else
 #define FB_COLOR_FORMAT VK_FORMAT_B8G8R8A8_UNORM
+#endif
+#endif
 #define VKVG_SURFACE_IMGS_REQUIREMENTS                                                                                 \
     (VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |                                    \
      VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT)

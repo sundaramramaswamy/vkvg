@@ -264,8 +264,9 @@ void _add_vertexf(VkvgContext ctx, float x, float y) {
     pVert->pos.y  = y;
     pVert->color  = ctx->curColor;
     pVert->uv.z   = -1;
-    LOG(VKVG_LOG_INFO_VBO, "Add VertexF %10d: pos:(%10.4f, %10.4f) uv:(%10.4f,%10.4f,%10.4f) color:0x%.8x \n",
-        ctx->vertCount, pVert->pos.x, pVert->pos.y, pVert->uv.x, pVert->uv.y, pVert->uv.z, pVert->color);
+    LOG(VKVG_LOG_INFO_VBO, "Add VertexF %10d: pos:(%10.4f, %10.4f) uv:(%10.4f,%10.4f,%10.4f) color:(%.3f,%.3f,%.3f,%.3f)\n",
+        ctx->vertCount, pVert->pos.x, pVert->pos.y, pVert->uv.x, pVert->uv.y, pVert->uv.z, pVert->color.r,
+        pVert->color.g, pVert->color.b, pVert->color.a);
     ctx->vertCount++;
     _check_vertex_cache_size(ctx);
 }
@@ -275,14 +276,15 @@ void _add_vertexf_unchecked(VkvgContext ctx, float x, float y) {
     pVert->pos.y  = y;
     pVert->color  = ctx->curColor;
     pVert->uv.z   = -1;
-    LOG(VKVG_LOG_INFO_VBO, "Add VertexU %10d: pos:(%10.4f, %10.4f) uv:(%10.4f,%10.4f,%10.4f) color:0x%.8x \n",
-        ctx->vertCount, pVert->pos.x, pVert->pos.y, pVert->uv.x, pVert->uv.y, pVert->uv.z, pVert->color);
+    LOG(VKVG_LOG_INFO_VBO, "Add VertexU %10d: pos:(%10.4f, %10.4f) uv:(%10.4f,%10.4f,%10.4f) color:(%.3f,%.3f,%.3f,%.3f)\n",
+        ctx->vertCount, pVert->pos.x, pVert->pos.y, pVert->uv.x, pVert->uv.y, pVert->uv.z, pVert->color.r,
+        pVert->color.g, pVert->color.b, pVert->color.a);
     ctx->vertCount++;
 }
 void _add_vertex(VkvgContext ctx, Vertex v) {
     ctx->vertexCache[ctx->vertCount] = v;
-    LOG(VKVG_LOG_INFO_VBO, "Add VertexV  %10d: pos:(%10.4f, %10.4f) uv:(%10.4f,%10.4f,%10.4f) color:0x%.8x \n",
-        ctx->vertCount, v.pos.x, v.pos.y, v.uv.x, v.uv.y, v.uv.z, v.color);
+    LOG(VKVG_LOG_INFO_VBO, "Add VertexV  %10d: pos:(%10.4f, %10.4f) uv:(%10.4f,%10.4f,%10.4f) color:(%.3f,%.3f,%.3f,%.3f)\n",
+        ctx->vertCount, v.pos.x, v.pos.y, v.uv.x, v.uv.y, v.uv.z, v.color.r, v.color.g, v.color.b, v.color.a);
     ctx->vertCount++;
     _check_vertex_cache_size(ctx);
 }

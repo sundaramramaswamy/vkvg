@@ -1087,10 +1087,10 @@ void _font_cache_font_extents(VkvgContext ctx, vkvg_font_extents_t* extents) {
 
 #ifdef DEBUG
 void _show_texture(vkvg_context* ctx) {
-    Vertex vs[] = {{{0, 0}, 0, {0, 0, 0}},
-                   {{0, FONT_PAGE_SIZE}, 0, {0, 1, 0}},
-                   {{FONT_PAGE_SIZE, 0}, 0, {1, 0, 0}},
-                   {{FONT_PAGE_SIZE, FONT_PAGE_SIZE}, 0, {1, 1, 0}}};
+    Vertex vs[] = {{{0, 0}, {0}, {0, 0, 0}},
+                   {{0, FONT_PAGE_SIZE}, {0}, {0, 1, 0}},
+                   {{FONT_PAGE_SIZE, 0}, {0}, {1, 0, 0}},
+                   {{FONT_PAGE_SIZE, FONT_PAGE_SIZE}, {0}, {1, 1, 0}}};
 
     VKVG_IBO_INDEX_TYPE firstIdx = (VKVG_IBO_INDEX_TYPE)(ctx->vertCount - ctx->curVertOffset);
     Vertex*             pVert    = &ctx->vertexCache[ctx->vertCount];

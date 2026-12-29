@@ -38,20 +38,23 @@
 #define FULLSCREEN_BIT         0x10000000
 #define SRCTYPE_MASK           0x000000FF
 
-#define CreateRgba(r, g, b, a) (((a & 0xFF) << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | b)
 #ifdef VKVG_PREMULT_ALPHA
-#define CreateRgbaf(r, g, b, a)                                                                                        \
-    ((((uint32_t)(a * 255.0f) & 0xFF) << 24) | (((uint32_t)(b * a * 255.0f) & 0xFF) << 16) |                           \
-     (((uint32_t)(g * a * 255.0f) & 0xFF) << 8) | ((uint32_t)(r * a * 255.0f) & 0xFF))
+#define CreateRgba(r, g, b, a)                                                                                         \
+    ((vec4){{(float)(r) / 255.0f * ((float)(a) / 255.0f)},                                                             \
+            {(float)(g) / 255.0f * ((float)(a) / 255.0f)},                                                             \
+            {(float)(b) / 255.0f * ((float)(a) / 255.0f)},                                                             \
+            {(float)(a) / 255.0f}})
+#define CreateRgbaf(r, g, b, a) ((vec4){{(r) * (a)}, {(g) * (a)}, {(b) * (a)}, {(a)}})
 #else
-#define CreateRgbaf(r, g, b, a)                                                                                        \
-    (((int)(a * 255.0f) << 24) | ((int)(b * 255.0f) << 16) | ((int)(g * 255.0f) << 8) | (int)(r * 255.0f))
+#define CreateRgba(r, g, b, a)                                                                                         \
+    ((vec4){{(float)(r) / 255.0f}, {(float)(g) / 255.0f}, {(float)(b) / 255.0f}, {(float)(a) / 255.0f}})
+#define CreateRgbaf(r, g, b, a) ((vec4){{(r)}, {(g)}, {(b)}, {(a)}})
 #endif
 
 typedef struct {
-    vec2     pos;
-    uint32_t color;
-    vec3     uv;
+    vec2 pos;
+    vec4 color;
+    vec3 uv;
 } Vertex;
 
 typedef struct {
@@ -82,7 +85,7 @@ typedef enum {
 } vkvg_clip_state_t;
 
 typedef struct _vkvg_context_save_t {
-    uint32_t                curColor;
+    vec4                    curColor;
     float                   lineWidth;
     float                   miterLimit;
     uint32_t                dashCount;  // value count in dash array, 0 if dash not set.
@@ -107,7 +110,7 @@ typedef struct _vkvg_context_t {
     vkvg_status_t    status;
     atomic_int       references;    // reference count
 
-    uint32_t         curColor;
+    vec4             curColor;
     float            lineWidth;
     float            miterLimit;
     uint32_t         dashCount;      // value count in dash array, 0 if dash not set.

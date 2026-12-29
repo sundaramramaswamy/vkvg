@@ -40,23 +40,28 @@ VkvgSurface vkvg_surface_create(VkvgDevice dev, uint32_t width, uint32_t height)
     return vkvg_surface_create_ms(dev, width, height, VK_SAMPLE_COUNT_1_BIT);
 }
 VkvgSurface vkvg_surface_create_for_VkhImage(VkvgDevice dev, void* vkhImg) {
-    VkvgSurface surf = _create_surface(dev, FB_COLOR_FORMAT, VK_SAMPLE_COUNT_1_BIT);
-    if (surf->status)
-        return surf;
-
     if (!vkhImg) {
-        surf->status = VKVG_STATUS_INVALID_IMAGE;
+        VkvgSurface surf = _create_surface(dev, FB_COLOR_FORMAT, VK_SAMPLE_COUNT_1_BIT);
+        if (!surf->status)
+            surf->status = VKVG_STATUS_INVALID_IMAGE;
         return surf;
     }
 
     VkhImage img = (VkhImage)vkhImg;
+    VkvgSurface surf = _create_surface(dev, img->infos.format, VK_SAMPLE_COUNT_1_BIT);
+    if (surf->status)
+        return surf;
+
     surf->width  = img->infos.extent.width;
     surf->height = img->infos.extent.height;
 
     surf->img = img;
 
-    vkh_image_create_sampler(img, VK_FILTER_NEAREST, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST,
-                             VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    if (!img->view)
+        vkh_image_create_view(img, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT);
+    if (!img->imported)
+        vkh_image_create_sampler(img, VK_FILTER_NEAREST, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                                 VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
 
     _create_surface_secondary_images(surf);
     _create_framebuffer(surf);

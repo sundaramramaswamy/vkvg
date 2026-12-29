@@ -52,9 +52,10 @@ void _transition_surf_images(VkvgSurface surf) {
                              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
 
-    vkh_image_set_layout(surf->cmd, surf->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    if (!surf->img->imported)
+        vkh_image_set_layout(surf->cmd, surf->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
     vkh_image_set_layout(surf->cmd, surf->stencil, dev->stencilAspectFlag, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                          VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
@@ -113,7 +114,7 @@ void _clear_surface(VkvgSurface surf, VkImageAspectFlags aspect) {
 
 VkRenderPass _createRenderPassNoResolve(surface_class* surf, VkAttachmentLoadOp loadOp,
                                                VkAttachmentLoadOp stencilLoadOp) {
-    VkAttachmentDescription attColor = {.format         = FB_COLOR_FORMAT,
+    VkAttachmentDescription attColor = {.format         = surf->format,
                                         .samples        = surf->samples,
                                         .loadOp         = loadOp,
                                         .storeOp        = VK_ATTACHMENT_STORE_OP_STORE,
@@ -160,7 +161,7 @@ VkRenderPass _createRenderPassNoResolve(surface_class* surf, VkAttachmentLoadOp 
     return rp;
 }
 VkRenderPass _createRenderPassMS(surface_class* surf, VkAttachmentLoadOp loadOp, VkAttachmentLoadOp stencilLoadOp) {
-    VkAttachmentDescription attColor        = {.format         = FB_COLOR_FORMAT,
+    VkAttachmentDescription attColor        = {.format         = surf->format,
                                                .samples        = surf->samples,
                                                .loadOp         = loadOp,
                                                .storeOp        = VK_ATTACHMENT_STORE_OP_DONT_CARE,
@@ -168,7 +169,7 @@ VkRenderPass _createRenderPassMS(surface_class* surf, VkAttachmentLoadOp loadOp,
                                                .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
                                                .initialLayout  = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                                .finalLayout    = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-    VkAttachmentDescription attColorResolve = {.format         = FB_COLOR_FORMAT,
+    VkAttachmentDescription attColorResolve = {.format         = surf->format,
                                                .samples        = VK_SAMPLE_COUNT_1_BIT,
                                                .loadOp         = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                                                .storeOp        = VK_ATTACHMENT_STORE_OP_STORE,
@@ -313,9 +314,9 @@ void _setupPipelines(surface_class* surf) {
     VkVertexInputBindingDescription vertexInputBinding = {
                                                           .binding = 0, .stride = sizeof(Vertex), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX};
 
-    VkVertexInputAttributeDescription vertexInputAttributs[3] = {{0, 0, VK_FORMAT_R32G32_SFLOAT, 0},
-                                                                 {1, 0, VK_FORMAT_R8G8B8A8_UNORM, 8},
-                                                                 {2, 0, VK_FORMAT_R32G32B32_SFLOAT, 12}};
+    VkVertexInputAttributeDescription vertexInputAttributs[3] = {{0, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, pos)},
+                                                                 {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, color)},
+                                                                 {2, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, uv)}};
 
     VkPipelineVertexInputStateCreateInfo vertexInputState = {
                                                              .sType                           = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,

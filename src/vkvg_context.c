@@ -21,7 +21,7 @@ static VkClearValue clearValues[3] = {
     {.color.float32 = {0, 0, 0, 0}}, {.depthStencil = {1.0f, 0}}, {.color.float32 = {0, 0, 0, 0}}};
 
 static const vkvg_context_save_t CTX_INIT = {
-    0xff000000, // opaque black
+    {{0.f}, {0.f}, {0.f}, {1.f}}, // opaque black
     1.f,
     10.f,
     0,
@@ -1095,7 +1095,7 @@ void vkvg_set_source_color(VkvgContext ctx, uint32_t c) {
     if (vkvg_status(ctx))
         return;
     RECORD(ctx, VKVG_CMD_SET_SOURCE_COLOR, c);
-    ctx->curColor = c;
+    ctx->curColor = CreateRgba(c & 0xff, (c >> 8) & 0xff, (c >> 16) & 0xff, (c >> 24) & 0xff);
     _update_cur_pattern(ctx, NULL);
 }
 void vkvg_set_source_rgb(VkvgContext ctx, float r, float g, float b) {
@@ -1110,6 +1110,12 @@ void vkvg_set_source_rgba(VkvgContext ctx, float r, float g, float b, float a) {
         return;
     RECORD(ctx, VKVG_CMD_SET_SOURCE_RGBA, r, g, b, a);
     ctx->curColor = CreateRgbaf(r, g, b, a);
+    _update_cur_pattern(ctx, NULL);
+}
+void vkvg_set_source_premult_rgba(VkvgContext ctx, float r, float g, float b, float a) {
+    if (vkvg_status(ctx))
+        return;
+    ctx->curColor = (vec4){{r}, {g}, {b}, {a}};
     _update_cur_pattern(ctx, NULL);
 }
 void vkvg_set_source_surface(VkvgContext ctx, VkvgSurface surf, float x, float y) {

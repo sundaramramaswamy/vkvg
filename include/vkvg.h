@@ -1416,6 +1416,16 @@ vkvg_public void vkvg_set_source_color(VkvgContext ctx, uint32_t c);
  */
 vkvg_public void vkvg_set_source_rgba(VkvgContext ctx, float r, float g, float b, float a);
 /**
+ * @brief set premultiplied color directly without alpha scaling.
+ *
+ * @param ctx a valid vkvg @ref context
+ * @param r the premultiplied red component.
+ * @param g the premultiplied green component.
+ * @param b the premultiplied blue component.
+ * @param a the alpha component.
+ */
+vkvg_public void vkvg_set_source_premult_rgba(VkvgContext ctx, float r, float g, float b, float a);
+/**
  * @brief set opaque color as new source.
  *
  * Set current source to the solid opaque color defined by the rgb components.
