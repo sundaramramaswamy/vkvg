@@ -10,7 +10,9 @@
     #extension GL_EXT_scalar_block_layout		: enable
 #endif
 
+#ifndef VKVG_USE_SLUG
 layout (set=0, binding = 0) uniform texture2DArray	fontMap;
+#endif
 layout (set=1, binding = 0) uniform texture2D		source;
 layout (set=1, binding = 1) uniform sampler			sourceSampler;
 #if defined(GL_EXT_scalar_block_layout) && defined(VKVG_ENABLE_VK_SCALAR_BLOCK_LAYOUT)
@@ -126,10 +128,12 @@ void main()
 		break;
 	}
 
+#ifndef VKVG_USE_SLUG
 	if (inFontUV.z >= 0) {
 		ivec2 texelCoords = ivec2(floor(inFontUV.xy));
 		c *= texelFetch(fontMap, ivec3(texelCoords, int(inFontUV.z)), 0).r;
 	}
+#endif
 
 #ifdef VKVG_PREMULT_ALPHA
 	c *= inOpacity;
