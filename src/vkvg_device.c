@@ -194,7 +194,6 @@ const void* vkvg_get_device_requirements(VkPhysicalDeviceFeatures* pEnabledFeatu
 
     pEnabledFeatures->fillModeNonSolid  = VK_TRUE;
     pEnabledFeatures->sampleRateShading = VK_TRUE;
-    pEnabledFeatures->logicOp           = VK_TRUE;
 
     void* pNext = NULL;
 

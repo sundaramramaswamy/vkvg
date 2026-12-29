@@ -400,16 +400,21 @@ void _setupPipelines(surface_class* surf) {
     VK_CHECK_RESULT(
         vkCreateGraphicsPipelines(dev->vkDev, dev->pipelineCache, 1, &pipelineCreateInfo, NULL, &surf->pipe_SUB));
 
-    colorBlendState.logicOpEnable    = VK_TRUE;
-    blendAttachmentState.blendEnable = VK_FALSE;
-    colorBlendState.logicOp          = VK_LOGIC_OP_CLEAR;
+    VkPipelineColorBlendAttachmentState savedBlend = blendAttachmentState;
+    blendAttachmentState.srcColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+    blendAttachmentState.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+    blendAttachmentState.colorBlendOp        = VK_BLEND_OP_ADD;
+    blendAttachmentState.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    blendAttachmentState.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    blendAttachmentState.alphaBlendOp        = VK_BLEND_OP_ADD;
     VK_CHECK_RESULT(
         vkCreateGraphicsPipelines(dev->vkDev, dev->pipelineCache, 1, &pipelineCreateInfo, NULL, &surf->pipe_CLEAR));
+    blendAttachmentState = savedBlend;
 
 #ifdef VKVG_WIRED_DEBUG
-    colorBlendState.logicOpEnable    = VK_FALSE;
-    blendAttachmentState.blendEnable = VK_TRUE;
-    colorBlendState.logicOp          = VK_LOGIC_OP_CLEAR;
+    blendAttachmentState.blendEnable    = VK_TRUE;
+    blendAttachmentState.colorBlendOp   = VK_BLEND_OP_ADD;
+    blendAttachmentState.alphaBlendOp   = VK_BLEND_OP_ADD;
 
     createInfo.pCode = (uint32_t*)wired_frag_spv;
 
