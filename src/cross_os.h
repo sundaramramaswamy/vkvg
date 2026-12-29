@@ -74,10 +74,10 @@ __pragma(warning(disable : 4505))
 #define vkvg_unlikely(x) (!!(x))
 #endif
 
-// 1. Check if we are in a POSIX environment that supports strncasecmp
-#if defined(_POSIX_C_SOURCE) && (_POSIX_C_SOURCE >= 200112L)
+// 1. Check if we are in a POSIX/MinGW/Apple environment that supports strncasecmp
+#if (defined(_POSIX_C_SOURCE) && (_POSIX_C_SOURCE >= 200112L)) || defined(__MINGW32__) || defined(__APPLE__)
 #include <strings.h> /* Provides the native strncasecmp */
-#elif !defined(__APPLE__)
+#else
 /* 2. Fallback: Implement our own C11-compliant version */
 #include <ctype.h>
 

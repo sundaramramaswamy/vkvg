@@ -59,7 +59,7 @@ if (CMAKE_BUILD_TYPE STREQUAL "Debug")
         ADD_COMPILE_OPTIONS(-g3) # include macro info in debug
       ENDIF()
     ELSEIF(MSVC)
-      ADD_COMPILE_OPTIONS(/TC /W4 /wd4201 /wd4204 /wd4221 /wd4100) # c11 compliant
+      ADD_COMPILE_OPTIONS($<$<COMPILE_LANGUAGE:C>:/TC> /W4 /wd4201 /wd4204 /wd4221 /wd4100) # c11 compliant
     ENDIF()
 ELSE()
     UNSET(ENABLE_VALIDATION CACHE)
@@ -75,7 +75,7 @@ ELSE()
       #ADD_COMPILE_OPTIONS(-w -flto)
       #ADD_COMPILE_OPTIONS(-fvisibility=hidden)
     ELSEIF(MSVC)
-      ADD_COMPILE_OPTIONS(/O2 /TC /W0 /Od)
+      ADD_COMPILE_OPTIONS($<$<COMPILE_LANGUAGE:C>:/TC> /W0 $<$<NOT:$<CONFIG:Debug>>:/O2>)
     ENDIF()
 ENDIF()
 

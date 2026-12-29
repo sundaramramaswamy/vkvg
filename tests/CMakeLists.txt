@@ -3,7 +3,10 @@ IF (VKVG_TEST_DIRECT_DRAW)
 	ADD_DEFINITIONS (-DVKVG_TEST_DIRECT_DRAW)
 ENDIF ()
 
-ADD_COMPILE_OPTIONS(-mavx2)
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" arch)
+if(arch MATCHES "^(x86_64|amd64|x64)$")
+  ADD_COMPILE_OPTIONS(-mavx2)
+endif()
 
 OPTION(VKVG_TEST_OFFSCREEN "Draw offscreen without presenting result." OFF)
 IF (VKVG_TEST_OFFSCREEN)
@@ -46,6 +49,7 @@ set(THREADS_PREFER_PTHREAD_FLAG TRUE)
 find_package(Threads REQUIRED)
 
 ADD_LIBRARY(tests_common OBJECT common/vkengine.c common/test.c common/rnd.c common/tinycthread.c)
+TARGET_LINK_LIBRARIES(tests_common PRIVATE ${GLFW3_LIBRARY})
 
 TARGET_INCLUDE_DIRECTORIES(tests_common
  	PRIVATE
