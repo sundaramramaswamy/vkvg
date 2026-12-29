@@ -390,6 +390,39 @@ void _setupPipelines(surface_class* surf) {
     VK_CHECK_RESULT(vkCreateGraphicsPipelines(dev->vkDev, dev->pipelineCache, 1, &pipelineCreateInfo, NULL,
                                               &surf->pipelineClipping));
 
+    VkStencilOpState clipEvenOddOpState = {VK_STENCIL_OP_KEEP,
+                                           VK_STENCIL_OP_INCREMENT_AND_CLAMP,
+                                           VK_STENCIL_OP_KEEP,
+                                           VK_COMPARE_OP_EQUAL,
+                                           STENCIL_ALL_BIT,
+                                           STENCIL_CLIP_MASK,
+                                           0x0};
+    dsStateCreateInfo.back = dsStateCreateInfo.front = clipEvenOddOpState;
+    VK_CHECK_RESULT(vkCreateGraphicsPipelines(dev->vkDev, dev->pipelineCache, 1, &pipelineCreateInfo, NULL,
+                                              &surf->pipelineClipEvenOdd));
+
+    VkStencilOpState clearFillBitOpState = {VK_STENCIL_OP_KEEP,
+                                            VK_STENCIL_OP_ZERO,
+                                            VK_STENCIL_OP_KEEP,
+                                            VK_COMPARE_OP_ALWAYS,
+                                            0x0,
+                                            STENCIL_FILL_MASK,
+                                            0x0};
+    dsStateCreateInfo.back = dsStateCreateInfo.front = clearFillBitOpState;
+    VK_CHECK_RESULT(vkCreateGraphicsPipelines(dev->vkDev, dev->pipelineCache, 1, &pipelineCreateInfo, NULL,
+                                              &surf->pipelineClearFillBit));
+
+    VkStencilOpState clipRestoreOpState = {VK_STENCIL_OP_KEEP,
+                                           VK_STENCIL_OP_REPLACE,
+                                           VK_STENCIL_OP_KEEP,
+                                           VK_COMPARE_OP_LESS,
+                                           STENCIL_CLIP_MASK,
+                                           STENCIL_CLIP_MASK,
+                                           0x0};
+    dsStateCreateInfo.back = dsStateCreateInfo.front = clipRestoreOpState;
+    VK_CHECK_RESULT(vkCreateGraphicsPipelines(dev->vkDev, dev->pipelineCache, 1, &pipelineCreateInfo, NULL,
+                                              &surf->pipelineClipRestore));
+
     dsStateCreateInfo.back = dsStateCreateInfo.front = stencilOpState;
     blendAttachmentState.colorWriteMask              = 0xf;
     pipelineCreateInfo.stageCount                    = 2;
@@ -585,6 +618,9 @@ surface_class* _create_surface_class (VkvgDevice dev, VkFormat format, VkSampleC
     vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipelinePolyFill, "PL Poly fill");
 #endif
     vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipelineClipping, "PL Clipping");
+    vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipelineClipEvenOdd, "PL Clip EvenOdd");
+    vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipelineClearFillBit, "PL Clear FillBit");
+    vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipelineClipRestore, "PL Clip Restore");
     vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipe_OVER, "PL draw Over");
     vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipe_SUB, "PL draw Substract");
     vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipe_CLEAR, "PL draw Clear");
@@ -610,6 +646,9 @@ void _destroy_surface_class (surface_class* surf) {
     vkDestroyPipeline(dev->vkDev, surf->pipelinePolyFill, NULL);
 #endif
     vkDestroyPipeline(dev->vkDev, surf->pipelineClipping, NULL);
+    vkDestroyPipeline(dev->vkDev, surf->pipelineClipEvenOdd, NULL);
+    vkDestroyPipeline(dev->vkDev, surf->pipelineClearFillBit, NULL);
+    vkDestroyPipeline(dev->vkDev, surf->pipelineClipRestore, NULL);
 
     vkDestroyPipeline(dev->vkDev, surf->pipe_OVER, NULL);
     vkDestroyPipeline(dev->vkDev, surf->pipe_SUB, NULL);

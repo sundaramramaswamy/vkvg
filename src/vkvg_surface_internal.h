@@ -26,6 +26,9 @@ typedef struct _surface_class {
     VkPipeline      pipe_ADD;                  /**< additive operator */
     VkPipeline      pipelinePolyFill;          /**< even-odd polygon filling first step */
     VkPipeline      pipelineClipping;          /**< draw on stencil to update clipping regions */
+    VkPipeline      pipelineClipEvenOdd;       /**< promote even-odd fill bit into clip depth */
+    VkPipeline      pipelineClearFillBit;      /**< clear even-odd fill bit after clip */
+    VkPipeline      pipelineClipRestore;       /**< clamp stencil clip depth down on restore */
 } surface_class;
 
 typedef struct _vkvg_surface_t {

@@ -841,6 +841,22 @@ void _clip_preserve(VkvgContext ctx) {
 
     LOG(VKVG_LOG_INFO, "CLIP: ctx = %p; path cpt = %d;\n", ctx, ctx->pathPtr / 2);
 
+    if (ctx->curFillRule == VKVG_FILL_RULE_EVEN_ODD) {
+        vec4 bounds = {FLT_MAX, FLT_MAX, FLT_MIN, FLT_MIN};
+        _poly_fill(ctx, &bounds);
+        if (bounds.xMin <= bounds.xMax && bounds.yMin <= bounds.yMax) {
+            CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->pSurf->surfClass->pipelineClipEvenOdd);
+            CmdSetStencilReference(ctx->cmd, VK_STENCIL_FRONT_AND_BACK, STENCIL_FILL_MASK | ctx->curClipRef);
+            _draw_full_screen_quad(ctx, &bounds);
+            CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->pSurf->surfClass->pipelineClearFillBit);
+            _draw_full_screen_quad(ctx, &bounds);
+        }
+        ctx->curClipRef++;
+        _bind_draw_pipeline(ctx);
+        CmdSetStencilReference(ctx->cmd, VK_STENCIL_FRONT_AND_BACK, ctx->curClipRef);
+        return;
+    }
+
     if (!ctx->cmdStarted)
         _start_cmd_for_render_pass2(ctx, false);
     else if (ctx->pushCstDirty)
@@ -1383,6 +1399,7 @@ void vkvg_restore(VkvgContext ctx) {
 
     _emit_draw_cmd_undrawn_vertices(ctx);
 
+    uint32_t prevClipRef = ctx->curClipRef;
     ctx->curClipRef = sav->curClipRef;
 
     if (sav->stencil) {
@@ -1423,12 +1440,29 @@ void vkvg_restore(VkvgContext ctx) {
         if (!_wait_ctx_flush_end(ctx))
             return;
         vkh_image_destroy(sav->stencil);
+    } else if (prevClipRef > ctx->curClipRef) {
+        if (ctx->curClipRef == 0) {
+            if (ctx->cmdStarted)
+                vkCmdClearAttachments(ctx->cmd, 1, &clearStencil, 1, &ctx->clearRect);
+            else if (ctx->renderPassBeginInfo.renderPass != ctx->pSurf->surfClass->renderPass_ClearAll)
+                ctx->renderPassBeginInfo.renderPass = ctx->pSurf->surfClass->renderPass_ClearStencil;
+        } else {
+            if (ctx->vertCount + 3 > ctx->sizeVBO)
+                _flush_cmd_buff(ctx);
+            if (!ctx->cmdStarted)
+                _start_cmd_for_render_pass2(ctx, false);
+            CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->pSurf->surfClass->pipelineClipRestore);
+            CmdSetStencilReference(ctx->cmd, VK_STENCIL_FRONT_AND_BACK, ctx->curClipRef);
+            _draw_full_screen_quad(ctx, NULL);
+        }
     }
 
-    if (ctx->cmdStarted)
-        CmdSetStencilReference(ctx->cmd, VK_STENCIL_FRONT_AND_BACK, ctx->curClipRef);
-
     memcpy((void*)&(ctx->curColor), (void*)sav, (uintptr_t)&(ctx->pattern) - (uintptr_t)&(ctx->curColor));
+
+    if (ctx->cmdStarted) {
+        _bind_draw_pipeline(ctx);
+        CmdSetStencilReference(ctx->cmd, VK_STENCIL_FRONT_AND_BACK, ctx->curClipRef);
+    }
 
     ctx->pushCstDirty = true;
 
