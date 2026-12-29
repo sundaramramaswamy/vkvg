@@ -22,6 +22,8 @@ typedef struct _surface_class {
     VkPipeline      pipe_OVER;                 /**< default operator */
     VkPipeline      pipe_SUB;
     VkPipeline      pipe_CLEAR;                /**< clear operator */
+    VkPipeline      pipe_SRC;                  /**< source (copy) operator */
+    VkPipeline      pipe_ADD;                  /**< additive operator */
     VkPipeline      pipelinePolyFill;          /**< even-odd polygon filling first step */
     VkPipeline      pipelineClipping;          /**< draw on stencil to update clipping regions */
 } surface_class;

@@ -588,6 +588,12 @@ void _bind_draw_pipeline(VkvgContext ctx) {
     case VKVG_OPERATOR_OVER:
         CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->pSurf->surfClass->pipe_OVER);
         break;
+    case VKVG_OPERATOR_SOURCE:
+        CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->pSurf->surfClass->pipe_SRC);
+        break;
+    case VKVG_OPERATOR_ADD:
+        CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->pSurf->surfClass->pipe_ADD);
+        break;
     case VKVG_OPERATOR_CLEAR:
         CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->pSurf->surfClass->pipe_CLEAR);
         break;

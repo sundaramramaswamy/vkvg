@@ -396,11 +396,12 @@ void _setupPipelines(surface_class* surf) {
     VK_CHECK_RESULT(
         vkCreateGraphicsPipelines(dev->vkDev, dev->pipelineCache, 1, &pipelineCreateInfo, NULL, &surf->pipe_OVER));
 
+    VkPipelineColorBlendAttachmentState savedBlend = blendAttachmentState;
     blendAttachmentState.alphaBlendOp = blendAttachmentState.colorBlendOp = VK_BLEND_OP_SUBTRACT;
     VK_CHECK_RESULT(
         vkCreateGraphicsPipelines(dev->vkDev, dev->pipelineCache, 1, &pipelineCreateInfo, NULL, &surf->pipe_SUB));
 
-    VkPipelineColorBlendAttachmentState savedBlend = blendAttachmentState;
+    blendAttachmentState = savedBlend;
     blendAttachmentState.srcColorBlendFactor = VK_BLEND_FACTOR_ZERO;
     blendAttachmentState.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
     blendAttachmentState.colorBlendOp        = VK_BLEND_OP_ADD;
@@ -409,6 +410,24 @@ void _setupPipelines(surface_class* surf) {
     blendAttachmentState.alphaBlendOp        = VK_BLEND_OP_ADD;
     VK_CHECK_RESULT(
         vkCreateGraphicsPipelines(dev->vkDev, dev->pipelineCache, 1, &pipelineCreateInfo, NULL, &surf->pipe_CLEAR));
+
+#ifdef VKVG_PREMULT_ALPHA
+    blendAttachmentState.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    blendAttachmentState.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+#else
+    blendAttachmentState.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    blendAttachmentState.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+#endif
+    blendAttachmentState.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+    blendAttachmentState.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    VK_CHECK_RESULT(
+        vkCreateGraphicsPipelines(dev->vkDev, dev->pipelineCache, 1, &pipelineCreateInfo, NULL, &surf->pipe_SRC));
+
+    blendAttachmentState.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    blendAttachmentState.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    VK_CHECK_RESULT(
+        vkCreateGraphicsPipelines(dev->vkDev, dev->pipelineCache, 1, &pipelineCreateInfo, NULL, &surf->pipe_ADD));
+
     blendAttachmentState = savedBlend;
 
 #ifdef VKVG_WIRED_DEBUG
@@ -569,6 +588,8 @@ surface_class* _create_surface_class (VkvgDevice dev, VkFormat format, VkSampleC
     vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipe_OVER, "PL draw Over");
     vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipe_SUB, "PL draw Substract");
     vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipe_CLEAR, "PL draw Clear");
+    vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipe_SRC, "PL draw Source");
+    vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipe_ADD, "PL draw Add");
 #endif
 
     atomic_init(&surf->references, 1);
@@ -593,6 +614,8 @@ void _destroy_surface_class (surface_class* surf) {
     vkDestroyPipeline(dev->vkDev, surf->pipe_OVER, NULL);
     vkDestroyPipeline(dev->vkDev, surf->pipe_SUB, NULL);
     vkDestroyPipeline(dev->vkDev, surf->pipe_CLEAR, NULL);
+    vkDestroyPipeline(dev->vkDev, surf->pipe_SRC, NULL);
+    vkDestroyPipeline(dev->vkDev, surf->pipe_ADD, NULL);
 
 #ifdef VKVG_WIRED_DEBUG
     vkDestroyPipeline(dev->vkDev, surf->pipelineWired, NULL);
