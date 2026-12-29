@@ -16,7 +16,8 @@ typedef struct {
     cnd_t upgrade_cond;
     int active_readers;
     int waiting_writers;
-    unsigned long writer_active;
+    bool writer_active;
+    thrd_t writer_owner;
     bool upgrade_pending;
 } rwlock_t;
 

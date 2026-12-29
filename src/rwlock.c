@@ -21,7 +21,7 @@ int rwlock_init(rwlock_t *rw) {
     }
     rw->active_readers = 0;
     rw->waiting_writers = 0;
-    rw->writer_active = 0;
+    rw->writer_active = false;
     rw->upgrade_pending = false;
     return 0;
 }
@@ -66,14 +66,15 @@ void rwlock_wrlock(rwlock_t *rw) {
         cnd_wait(&rw->write_cond, &rw->mtx);
     }
     rw->waiting_writers--;
-    rw->writer_active = thrd_current();
+    rw->writer_owner = thrd_current();
+    rw->writer_active = true;
     LOG(VKVG_LOG_THREAD, "rwlock write lock #%lu\n", thrd_current());
     mtx_unlock(&rw->mtx);
 }
 
 void rwlock_wrunlock(rwlock_t *rw) {
     mtx_lock(&rw->mtx);
-    rw->writer_active = 0;
+    rw->writer_active = false;
     LOG(VKVG_LOG_THREAD, "rwlock write unlock #%lu\n", thrd_current());
     if (rw->waiting_writers > 0) {
         cnd_signal(&rw->write_cond);
@@ -98,7 +99,8 @@ bool rwlock_try_upgrade(rwlock_t *rw) {
             cnd_wait(&rw->write_cond, &rw->mtx);
         }
         rw->waiting_writers--;
-        rw->writer_active = thrd_current();
+        rw->writer_owner = thrd_current();
+        rw->writer_active = true;
         LOG(VKVG_LOG_THREAD, "rwlock read upgrade failed #%lu\n", thrd_current());
         mtx_unlock(&rw->mtx);
         return false; // State may have changed while lock was dropped
@@ -113,7 +115,8 @@ bool rwlock_try_upgrade(rwlock_t *rw) {
     // Transition directly from the sole reader to active writer
     rw->active_readers = 0;
     rw->upgrade_pending = false;
-    rw->writer_active = thrd_current();
+    rw->writer_owner = thrd_current();
+    rw->writer_active = true;
     LOG(VKVG_LOG_THREAD, "rwlock read upgrade -> write lock #%lu\n", thrd_current());
     mtx_unlock(&rw->mtx);
     return true; // Upgraded atomically without losing read state
@@ -121,7 +124,7 @@ bool rwlock_try_upgrade(rwlock_t *rw) {
 
 void rwlock_downgrade(rwlock_t *rw) {
     mtx_lock(&rw->mtx);
-    rw->writer_active = 0;
+    rw->writer_active = false;
     rw->active_readers = 1;
     LOG(VKVG_LOG_THREAD, "rwlock write downgrade -> read lock #%lu\n", thrd_current());
     // Wake waiting readers if no standard writers are queued ahead of them
@@ -132,8 +135,8 @@ void rwlock_downgrade(rwlock_t *rw) {
 }
 void rwlock_unlock(rwlock_t *rw) {
     mtx_lock(&rw->mtx);
-    if (rw->writer_active == thrd_current()) {
-        rw->writer_active = 0;
+    if (rw->writer_active && thrd_equal(rw->writer_owner, thrd_current())) {
+        rw->writer_active = false;
         LOG(VKVG_LOG_THREAD, "rwlock write unlock #%lu\n", thrd_current());
         if (rw->waiting_writers > 0) {
             cnd_signal(&rw->write_cond);
@@ -153,7 +156,7 @@ void rwlock_unlock(rwlock_t *rw) {
 }
 bool rwlock_cur_thrd_has_wlock(rwlock_t *rw) {
     mtx_lock(&rw->mtx);
-    bool has_wlock = (rw->writer_active == thrd_current());
+    bool has_wlock = rw->writer_active && thrd_equal(rw->writer_owner, thrd_current());
     mtx_unlock(&rw->mtx);
     return has_wlock;
 }
