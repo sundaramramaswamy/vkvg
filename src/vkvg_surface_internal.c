@@ -8,6 +8,7 @@
 #include "vkvg_pattern.h"
 
 #include "vkh_queue.h"
+#include "vkh_image.h"
 
 #include "shaders.h"
 

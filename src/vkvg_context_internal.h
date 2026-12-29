@@ -168,7 +168,6 @@ typedef struct _vkvg_context_t {
     VkFence flushFence; // context fence
 #endif
     VkSemaphore          extWaitSemaphore;
-    VkPipelineStageFlags extWaitStage;
     bool                 extSyncActive;
     bool                 extMidFrameSubmitted;
     // VkDescriptorImageInfo sourceDescriptor;	//Store view/sampler in context

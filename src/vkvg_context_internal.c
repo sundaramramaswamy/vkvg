@@ -441,16 +441,9 @@ bool _wait_and_submit_cmd(VkvgContext ctx) {
         return false;
     ResetFences(ctx->dev->vkDev, 1, &ctx->flushFence);
     if (ctx->extSyncActive && ctx->extWaitSemaphore != VK_NULL_HANDLE) {
-        VkvgDevice           dev   = ctx->dev;
-        VkPipelineStageFlags stage = ctx->extWaitStage ? ctx->extWaitStage : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-        VkSubmitInfo         submitInfo = {.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                                           .waitSemaphoreCount = 1,
-                                           .pWaitSemaphores    = &ctx->extWaitSemaphore,
-                                           .pWaitDstStageMask  = &stage,
-                                           .commandBufferCount = 1,
-                                           .pCommandBuffers    = &ctx->cmd};
+        VkvgDevice dev = ctx->dev;
         LOCK_DEVICE
-        VK_CHECK_RESULT(vkQueueSubmit(dev->gQueue->queue, 1, &submitInfo, ctx->flushFence));
+        vkh_cmd_submit_with_semaphores(dev->gQueue, &ctx->cmd, ctx->extWaitSemaphore, VK_NULL_HANDLE, ctx->flushFence);
         UNLOCK_DEVICE
         ctx->extWaitSemaphore = VK_NULL_HANDLE;
     } else {
@@ -646,7 +639,7 @@ void _start_cmd_for_render_pass2(VkvgContext ctx, bool bindPL) {
         vkh_image_set_layout(ctx->cmd, ctx->pSurf->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-        if (ctx->pSurf->stencil->layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+        if (vkh_image_get_layout(ctx->pSurf->stencil) != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
             vkh_image_set_layout(ctx->cmd, ctx->pSurf->stencil, ctx->dev->stencilAspectFlag,
                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);

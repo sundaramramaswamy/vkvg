@@ -5,6 +5,7 @@
 #include "vkvg_context_internal.h"
 #include "vkvg_surface_internal.h"
 #include "vkvg_pattern.h"
+#include "vkh_image.h"
 #include "vkh_queue.h"
 
 #ifdef DEBUG
@@ -47,7 +48,6 @@ void _init_ctx(VkvgContext ctx) {
     ctx->extSyncActive             = false;
     ctx->extMidFrameSubmitted      = false;
     ctx->extWaitSemaphore          = VK_NULL_HANDLE;
-    ctx->extWaitStage              = 0;
 
     ctx->bounds                          = (VkRect2D){{0, 0}, {ctx->pSurf->width, ctx->pSurf->height}};
     ctx->pushConsts                      = (push_constants){{.a = 1},
@@ -180,7 +180,7 @@ VkvgContext vkvg_create(VkvgSurface surf) {
 void _clear_context(VkvgContext ctx);
 
 void vkvg_context_begin_external_frame(VkvgContext ctx, VkvgSurface surf, VkSemaphore waitSemaphore,
-                                       VkPipelineStageFlags waitStage, bool invalidateImage) {
+                                       bool invalidateImage) {
     if (vkvg_status(ctx) || vkvg_surface_status(surf))
         return;
 
@@ -210,7 +210,6 @@ void vkvg_context_begin_external_frame(VkvgContext ctx, VkvgSurface surf, VkSema
     ctx->extSyncActive        = true;
     ctx->extMidFrameSubmitted = false;
     ctx->extWaitSemaphore     = waitSemaphore;
-    ctx->extWaitStage         = waitStage;
 }
 
 void vkvg_context_end_external_frame(VkvgContext ctx, VkCommandBuffer* outCmd, VkSemaphore* outWaitSemaphore) {
@@ -243,7 +242,6 @@ void vkvg_context_end_external_frame(VkvgContext ctx, VkCommandBuffer* outCmd, V
     ctx->extSyncActive        = false;
     ctx->extMidFrameSubmitted = false;
     ctx->extWaitSemaphore     = VK_NULL_HANDLE;
-    ctx->extWaitStage         = 0;
 
     _clear_context(ctx);
     if (ctx->pattern) {

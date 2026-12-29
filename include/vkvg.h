@@ -1028,11 +1028,10 @@ vkvg_public void vkvg_flush(VkvgContext ctx);
  * @param ctx The vkvg context.
  * @param surf Target surface for this frame.
  * @param waitSemaphore Optional binary semaphore consumed on the first GPU submit of the frame.
- * @param waitStage Pipeline stage mask for waitSemaphore.
  * @param invalidateImage If true, marks the image layout as VK_IMAGE_LAYOUT_UNDEFINED before drawing.
  */
 vkvg_public void vkvg_context_begin_external_frame(VkvgContext ctx, VkvgSurface surf, VkSemaphore waitSemaphore,
-                                                   VkPipelineStageFlags waitStage, bool invalidateImage);
+                                                   bool invalidateImage);
 /**
  * @brief Flush pending draws into an un-ended command buffer for external submission.
  *
