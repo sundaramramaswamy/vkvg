@@ -42,7 +42,12 @@ void _init_ctx(VkvgContext ctx) {
 
     ctx->cmdStarted                = false;
     ctx->curClipState              = vkvg_clip_state_none;
-    ctx->vertCount = ctx->indCount = 0;
+    ctx->vertCount = ctx->indCount = ctx->curVertOffset = ctx->curIndStart = 0;
+    ctx->pushCstDirty              = true;
+    ctx->extSyncActive             = false;
+    ctx->extMidFrameSubmitted      = false;
+    ctx->extWaitSemaphore          = VK_NULL_HANDLE;
+    ctx->extWaitStage              = 0;
 
     ctx->bounds                          = (VkRect2D){{0, 0}, {ctx->pSurf->width, ctx->pSurf->height}};
     ctx->pushConsts                      = (push_constants){{.a = 1},
@@ -172,6 +177,91 @@ VkvgContext vkvg_create(VkvgSurface surf) {
 
     return ctx;
 }
+void _clear_context(VkvgContext ctx);
+
+void vkvg_context_begin_external_frame(VkvgContext ctx, VkvgSurface surf, VkSemaphore waitSemaphore,
+                                       VkPipelineStageFlags waitStage, bool invalidateImage) {
+    if (vkvg_status(ctx) || vkvg_surface_status(surf))
+        return;
+
+    _clear_context(ctx);
+    if (ctx->pattern) {
+        vkvg_pattern_destroy(ctx->pattern);
+        ctx->pattern = NULL;
+    }
+    if (ctx->currentFont) {
+        vkvg_font_destroy(ctx->currentFont);
+        ctx->currentFont = NULL;
+    }
+
+    VkvgSurface oldSurf = ctx->pSurf;
+    ctx->pSurf          = surf;
+    surf->newSurf       = true;
+    surf->gradCount     = 0;
+    if (invalidateImage && surf->img)
+        surf->img->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    _init_ctx(ctx);
+    if (oldSurf)
+        vkvg_surface_destroy(oldSurf);
+    _clear_path(ctx);
+
+    ctx->cmd                  = ctx->cmdBuffers[0];
+    ctx->extSyncActive        = true;
+    ctx->extMidFrameSubmitted = false;
+    ctx->extWaitSemaphore     = waitSemaphore;
+    ctx->extWaitStage         = waitStage;
+}
+
+void vkvg_context_end_external_frame(VkvgContext ctx, VkCommandBuffer* outCmd, VkSemaphore* outWaitSemaphore) {
+    if (outCmd)
+        *outCmd = VK_NULL_HANDLE;
+    if (outWaitSemaphore)
+        *outWaitSemaphore = VK_NULL_HANDLE;
+    if (vkvg_status(ctx))
+        return;
+
+    if (outWaitSemaphore)
+        *outWaitSemaphore = ctx->extWaitSemaphore;
+
+    _emit_draw_cmd_undrawn_vertices(ctx);
+    if (!ctx->cmdStarted)
+        _start_cmd_for_render_pass2(ctx, false);
+
+    _end_render_pass(ctx);
+    _flush_vertices_caches(ctx);
+
+    if (outCmd)
+        *outCmd = ctx->cmd;
+
+    if (ctx->cmd == ctx->cmdBuffers[0])
+        ctx->cmd = ctx->cmdBuffers[1];
+    else
+        ctx->cmd = ctx->cmdBuffers[0];
+
+    ctx->cmdStarted           = false;
+    ctx->extSyncActive        = false;
+    ctx->extMidFrameSubmitted = false;
+    ctx->extWaitSemaphore     = VK_NULL_HANDLE;
+    ctx->extWaitStage         = 0;
+
+    _clear_context(ctx);
+    if (ctx->pattern) {
+        vkvg_pattern_destroy(ctx->pattern);
+        ctx->pattern = NULL;
+    }
+    if (ctx->currentFont) {
+        vkvg_font_destroy(ctx->currentFont);
+        ctx->currentFont = NULL;
+    }
+    if (ctx->pSurf) {
+        ctx->pSurf->gradCount = 0;
+        VkvgSurface doneSurf  = ctx->pSurf;
+        ctx->pSurf            = NULL;
+        vkvg_surface_destroy(doneSurf);
+    }
+}
+
 void vkvg_flush(VkvgContext ctx) {
     if (vkvg_status(ctx))
         return;

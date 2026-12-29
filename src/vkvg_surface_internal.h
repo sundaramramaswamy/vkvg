@@ -44,6 +44,7 @@ typedef struct _vkvg_surface_t {
     VkCommandPool   cmdPool; // local pools ensure thread safety
     VkCommandBuffer cmd;     // surface local command buffer.
     bool            newSurf;
+    bool            ownsImgWrapper;
     mtx_t           mutex;
 #ifdef VKVG_ENABLE_VK_TIMELINE_SEMAPHORE
     VkSemaphore timeline; /**< Timeline semaphore */

@@ -72,6 +72,35 @@ VkvgSurface vkvg_surface_create_for_VkhImage(VkvgDevice dev, void* vkhImg) {
     surf->status = VKVG_STATUS_SUCCESS;
     return surf;
 }
+VkvgSurface vkvg_surface_create_for_vk_image(VkvgDevice dev, VkImage vkImg, VkFormat format, uint32_t width,
+                                             uint32_t height) {
+    if (vkImg == VK_NULL_HANDLE || width == 0 || height == 0) {
+        VkvgSurface surf = _create_surface(dev, format, VK_SAMPLE_COUNT_1_BIT);
+        if (!surf->status)
+            surf->status = VKVG_STATUS_INVALID_IMAGE;
+        return surf;
+    }
+
+    VkvgSurface surf = _create_surface(dev, format, VK_SAMPLE_COUNT_1_BIT);
+    if (surf->status)
+        return surf;
+
+    VkhImage img = vkh_image_import(dev->vkhDev, vkImg, format, width, height);
+    vkh_image_create_view(img, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT);
+
+    surf->width          = width;
+    surf->height         = height;
+    surf->img            = img;
+    surf->newSurf        = true;
+    surf->ownsImgWrapper = true;
+
+    _create_surface_secondary_images(surf);
+    _create_framebuffer(surf);
+    _transition_surf_images(surf);
+
+    surf->status = VKVG_STATUS_SUCCESS;
+    return surf;
+}
 // TODO: it would be better to blit in original size and create ms final image with dest surf dims
 VkvgSurface vkvg_surface_create_from_bitmap(VkvgDevice dev, unsigned char* img, uint32_t width, uint32_t height) {
     VkvgSurface surf = _create_surface(dev, FB_COLOR_FORMAT, VK_SAMPLE_COUNT_1_BIT);
@@ -204,7 +233,7 @@ void vkvg_surface_destroy(VkvgSurface surf) {
     vkDestroyCommandPool(dev->vkDev, surf->cmdPool, NULL);
     vkDestroyFramebuffer(dev->vkDev, surf->fb, NULL);
 
-    if (!surf->img->imported)
+    if (!surf->img->imported || surf->ownsImgWrapper)
         vkh_image_destroy(surf->img);
 
     vkh_image_destroy(surf->imgMS);

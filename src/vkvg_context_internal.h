@@ -167,6 +167,10 @@ typedef struct _vkvg_context_t {
 #else
     VkFence flushFence; // context fence
 #endif
+    VkSemaphore          extWaitSemaphore;
+    VkPipelineStageFlags extWaitStage;
+    bool                 extSyncActive;
+    bool                 extMidFrameSubmitted;
     // VkDescriptorImageInfo sourceDescriptor;	//Store view/sampler in context
 
     VkCommandPool    cmdPool;        // local pools ensure thread safety
@@ -281,6 +285,8 @@ void _vao_add_rectangle(VkvgContext ctx, float x, float y, float width, float he
 void _bind_draw_pipeline(VkvgContext ctx);
 void _create_cmd_buff(VkvgContext ctx);
 void _check_vao_size(VkvgContext ctx);
+void _end_render_pass(VkvgContext ctx);
+void _flush_vertices_caches(VkvgContext ctx);
 void _flush_cmd_buff(VkvgContext ctx);
 void _ensure_renderpass_is_started(VkvgContext ctx);
 void _emit_draw_cmd_undrawn_vertices(VkvgContext ctx);

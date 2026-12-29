@@ -778,6 +778,20 @@ vkvg_public VkvgSurface vkvg_surface_create_from_image(VkvgDevice dev, const cha
  */
 vkvg_public VkvgSurface vkvg_surface_create_for_VkhImage(VkvgDevice dev, void* vkhImg);
 /**
+ * @brief Create a new vkvg surface wrapping an existing Vulkan VkImage.
+ *
+ * The VkImage remains owned by the caller; vkvg creates and manages its own VkImageView,
+ * VkFramebuffer, and stencil attachment.
+ * @param dev The vkvg device.
+ * @param vkImg Caller-owned Vulkan image.
+ * @param format Format of vkImg.
+ * @param width Width in pixels.
+ * @param height Height in pixels.
+ * @return A new surface wrapping vkImg.
+ */
+vkvg_public VkvgSurface vkvg_surface_create_for_vk_image(VkvgDevice dev, VkImage vkImg, VkFormat format,
+                                                         uint32_t width, uint32_t height);
+/**
  * @brief Create a new vkvg surface from an in memory rgba bitmap
  * @param dev The vkvg device used for creating the surface.
  * @param img a pointer to a rgba encoded bimap
@@ -1006,6 +1020,30 @@ vkvg_public uint32_t vkvg_get_reference_count(VkvgContext ctx);
  * @param ctx The vkvg context to flush.
  */
 vkvg_public void vkvg_flush(VkvgContext ctx);
+/**
+ * @brief Bind a surface to an idle context for an externally synchronized frame.
+ *
+ * Retargets an existing context without waiting on internal fences. The caller must guarantee
+ * that previous GPU submissions using this context's vertex/index buffers have completed.
+ * @param ctx The vkvg context.
+ * @param surf Target surface for this frame.
+ * @param waitSemaphore Optional binary semaphore consumed on the first GPU submit of the frame.
+ * @param waitStage Pipeline stage mask for waitSemaphore.
+ * @param invalidateImage If true, marks the image layout as VK_IMAGE_LAYOUT_UNDEFINED before drawing.
+ */
+vkvg_public void vkvg_context_begin_external_frame(VkvgContext ctx, VkvgSurface surf, VkSemaphore waitSemaphore,
+                                                   VkPipelineStageFlags waitStage, bool invalidateImage);
+/**
+ * @brief Flush pending draws into an un-ended command buffer for external submission.
+ *
+ * Emits remaining draws, ends the render pass, uploads vertex/index caches, detaches the
+ * surface, and returns the recording VkCommandBuffer and any unconsumed wait semaphore.
+ * @param ctx The vkvg context.
+ * @param outCmd Receives the recording VkCommandBuffer (caller ends and submits it).
+ * @param outWaitSemaphore Receives waitSemaphore if not already consumed by a mid-frame flush.
+ */
+vkvg_public void vkvg_context_end_external_frame(VkvgContext ctx, VkCommandBuffer* outCmd,
+                                                 VkSemaphore* outWaitSemaphore);
 /**
  * @brief Start a new empty path.
  *
