@@ -18,7 +18,7 @@ const float DBG_LAB_COLOR_CLIP[4] = {0, 1, 1, 1};
 #endif
 #define CTX_SAVE_SIZE_INI 10
 // todo:this could be used to define a default background
-static VkClearValue clearValues[3] = {
+static const VkClearValue CLEAR_VALUES_INIT[3] = {
     {.color.float32 = {0, 0, 0, 0}}, {.depthStencil = {1.0f, 0}}, {.color.float32 = {0, 0, 0, 0}}};
 
 static const vkvg_context_save_t CTX_INIT = {
@@ -57,10 +57,11 @@ void _init_ctx(VkvgContext ctx) {
                                                             VKVG_IDENTITY_MATRIX,
                                                             VKVG_IDENTITY_MATRIX};
     ctx->clearRect                       = (VkClearRect){{{0}, {ctx->pSurf->width, ctx->pSurf->height}}, 0, 1};
+    memcpy(ctx->clearValues, CLEAR_VALUES_INIT, sizeof(ctx->clearValues));
     ctx->renderPassBeginInfo.framebuffer = ctx->pSurf->fb;
     ctx->renderPassBeginInfo.renderArea.extent.width  = ctx->pSurf->width;
     ctx->renderPassBeginInfo.renderArea.extent.height = ctx->pSurf->height;
-    ctx->renderPassBeginInfo.pClearValues             = clearValues;
+    ctx->renderPassBeginInfo.pClearValues             = ctx->clearValues;
     ctx->curClipRef = 0;
 
     LOCK_SURFACE(ctx->pSurf)
@@ -918,9 +919,66 @@ void vkvg_clear(VkvgContext ctx) {
         vkCmdClearAttachments(ctx->cmd, 2, ca, 1, &ctx->clearRect);
         CmdSetStencilReference(ctx->cmd, VK_STENCIL_FRONT_AND_BACK, ctx->curClipRef);
     } else {
+        memcpy(ctx->clearValues, CLEAR_VALUES_INIT, sizeof(ctx->clearValues));
         ctx->renderPassBeginInfo.renderPass = ctx->pSurf->surfClass->renderPass_ClearAll;
         _start_cmd_for_render_pass(ctx);
     }
+}
+void vkvg_clear_premult_rgba(VkvgContext ctx, float r, float g, float b, float a) {
+    if (vkvg_status(ctx))
+        return;
+
+    _emit_draw_cmd_undrawn_vertices(ctx);
+
+    if (ctx->curClipRef == 0) {
+        if (ctx->cmdStarted) {
+            VkClearAttachment ca = {.aspectMask      = VK_IMAGE_ASPECT_COLOR_BIT,
+                                    .colorAttachment = 0,
+                                    .clearValue      = {.color.float32 = {r, g, b, a}}};
+            vkCmdClearAttachments(ctx->cmd, 1, &ca, 1, &ctx->clearRect);
+        } else {
+            ctx->clearValues[0].color.float32[0] = r;
+            ctx->clearValues[0].color.float32[1] = g;
+            ctx->clearValues[0].color.float32[2] = b;
+            ctx->clearValues[0].color.float32[3] = a;
+            ctx->clearValues[2].color.float32[0] = r;
+            ctx->clearValues[2].color.float32[1] = g;
+            ctx->clearValues[2].color.float32[2] = b;
+            ctx->clearValues[2].color.float32[3] = a;
+            ctx->renderPassBeginInfo.renderPass  = ctx->pSurf->surfClass->renderPass_ClearAll;
+        }
+        return;
+    }
+
+    if (ctx->vertCount + 3 > ctx->sizeVBO)
+        _flush_cmd_buff(ctx);
+    if (!ctx->cmdStarted)
+        _start_cmd_for_render_pass2(ctx, false);
+
+    const vec4     savedColor   = ctx->curColor;
+    const uint32_t savedPatType = ctx->pushConsts.fsq_patternType;
+    const float    savedOpacity = ctx->pushConsts.opacity;
+
+    ctx->curColor                   = (vec4){{r}, {g}, {b}, {a}};
+    ctx->pushConsts.fsq_patternType = VKVG_PATTERN_TYPE_SOLID;
+    if (savedOpacity != 1.0f) {
+        ctx->pushConsts.opacity = 1.0f;
+        _update_push_constants(ctx);
+    }
+
+    CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->pSurf->surfClass->pipe_SRC);
+    CmdSetStencilReference(ctx->cmd, VK_STENCIL_FRONT_AND_BACK, ctx->curClipRef);
+    _draw_full_screen_quad(ctx, NULL);
+
+    ctx->curColor                   = savedColor;
+    ctx->pushConsts.fsq_patternType = savedPatType;
+    if (savedPatType != VKVG_PATTERN_TYPE_SOLID)
+        ctx->pushCstDirty = true;
+    if (savedOpacity != 1.0f) {
+        ctx->pushConsts.opacity = savedOpacity;
+        _update_push_constants(ctx);
+    }
+    _bind_draw_pipeline(ctx);
 }
 void _clip_preserve(VkvgContext ctx) {
     _finish_path(ctx);

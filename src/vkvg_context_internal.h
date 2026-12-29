@@ -207,6 +207,7 @@ typedef struct _vkvg_context_t {
     uint32_t             curClipRef;
 
     VkhImage*            savedStencils;   // additional image for saving contexes once more than 6 save/restore are reached
+    VkClearValue          clearValues[3];
     VkRenderPassBeginInfo renderPassBeginInfo;
 } vkvg_context;
 

@@ -1023,8 +1023,10 @@ vkvg_public void vkvg_flush(VkvgContext ctx);
 /**
  * @brief Bind a surface to an idle context for an externally synchronized frame.
  *
- * Retargets an existing context without waiting on internal fences. The caller must guarantee
- * that previous GPU submissions using this context's vertex/index buffers have completed.
+ * Retargets an existing context without waiting on internal fences and resets all context graphics
+ * state (transform, operator, fill rule, color, stroke, dashes, clip, and path) to defaults.
+ * The caller must guarantee that previous GPU submissions using this context's vertex/index
+ * buffers have completed.
  * @param ctx The vkvg context.
  * @param surf Target surface for this frame.
  * @param waitSemaphore Optional binary semaphore consumed on the first GPU submit of the frame.
@@ -1382,6 +1384,19 @@ vkvg_public void vkvg_paint(VkvgContext ctx);
  * @param ctx a valid vkvg @ref context
  */
 vkvg_public void vkvg_clear(VkvgContext ctx); // use vkClearAttachment to speed up clearing surf
+/**
+ * @brief Clear surface color within the active clip using premultiplied RGBA.
+ *
+ * Ignores the context transform and preserves all graphics state. Uses render pass
+ * LOAD_OP_CLEAR when called unclipped before the first draw of a pass, vkCmdClearAttachments
+ * when unclipped mid-pass, or a stenciled fullscreen quad when clipped.
+ * @param ctx a valid vkvg @ref context
+ * @param r the premultiplied red component.
+ * @param g the premultiplied green component.
+ * @param b the premultiplied blue component.
+ * @param a the alpha component.
+ */
+vkvg_public void vkvg_clear_premult_rgba(VkvgContext ctx, float r, float g, float b, float a);
 /**
  * @brief Reset the current clip region.
  *
