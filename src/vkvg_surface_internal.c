@@ -10,7 +10,7 @@
 #include "vkh_queue.h"
 #include "vkh_image.h"
 
-#include "shaders.h"
+#include <shaders.h>
 
 void _explicit_ms_resolve(VkvgSurface surf) {
     LOCK_SURFACE(surf)
@@ -465,6 +465,80 @@ void _setupPipelines(surface_class* surf) {
 
     blendAttachmentState = savedBlend;
 
+#ifdef VKVG_USE_SLUG
+    VkShaderModule modSlugVert = VK_NULL_HANDLE, modSlugFrag = VK_NULL_HANDLE;
+    createInfo.pCode    = (uint32_t*)vkvg_slug_vert_spv;
+    createInfo.codeSize = vkvg_slug_vert_spv_len;
+    VK_CHECK_RESULT(vkCreateShaderModule(dev->vkDev, &createInfo, NULL, &modSlugVert));
+    createInfo.pCode    = (uint32_t*)vkvg_slug_frag_spv;
+    createInfo.codeSize = vkvg_slug_frag_spv_len;
+    VK_CHECK_RESULT(vkCreateShaderModule(dev->vkDev, &createInfo, NULL, &modSlugFrag));
+
+    VkVertexInputBindingDescription slugVertexInputBinding = {
+        .binding = 0, .stride = sizeof(SlugVertex), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription slugVertexInputAttribs[6] = {
+        {0, 0, VK_FORMAT_R32G32_SFLOAT,       offsetof(SlugVertex, pos)},
+        {1, 0, VK_FORMAT_R32G32_SFLOAT,       offsetof(SlugVertex, texcoord)},
+        {2, 0, VK_FORMAT_R32G32_SFLOAT,       offsetof(SlugVertex, normal)},
+        {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(SlugVertex, jac)},
+        {4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(SlugVertex, color)},
+        {5, 0, VK_FORMAT_R32_UINT,            offsetof(SlugVertex, glyph_loc)},
+    };
+    VkPipelineVertexInputStateCreateInfo slugVertexInputState = {
+        .sType                           = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        .vertexBindingDescriptionCount   = 1,
+        .pVertexBindingDescriptions      = &slugVertexInputBinding,
+        .vertexAttributeDescriptionCount = 6,
+        .pVertexAttributeDescriptions    = slugVertexInputAttribs};
+
+    shaderStages[0].module               = modSlugVert;
+    shaderStages[1].module               = modSlugFrag;
+    pipelineCreateInfo.pVertexInputState = &slugVertexInputState;
+    pipelineCreateInfo.stageCount        = 2;
+
+    VK_CHECK_RESULT(
+        vkCreateGraphicsPipelines(dev->vkDev, dev->pipelineCache, 1, &pipelineCreateInfo, NULL, &surf->pipe_slug_OVER));
+
+    blendAttachmentState.alphaBlendOp = blendAttachmentState.colorBlendOp = VK_BLEND_OP_SUBTRACT;
+    VK_CHECK_RESULT(
+        vkCreateGraphicsPipelines(dev->vkDev, dev->pipelineCache, 1, &pipelineCreateInfo, NULL, &surf->pipe_slug_SUB));
+
+    blendAttachmentState                     = savedBlend;
+    blendAttachmentState.srcColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+    blendAttachmentState.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+    blendAttachmentState.colorBlendOp        = VK_BLEND_OP_ADD;
+    blendAttachmentState.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    blendAttachmentState.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    blendAttachmentState.alphaBlendOp        = VK_BLEND_OP_ADD;
+    VK_CHECK_RESULT(
+        vkCreateGraphicsPipelines(dev->vkDev, dev->pipelineCache, 1, &pipelineCreateInfo, NULL, &surf->pipe_slug_CLEAR));
+
+#ifdef VKVG_PREMULT_ALPHA
+    blendAttachmentState.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    blendAttachmentState.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+#else
+    blendAttachmentState.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    blendAttachmentState.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+#endif
+    blendAttachmentState.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+    blendAttachmentState.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    VK_CHECK_RESULT(
+        vkCreateGraphicsPipelines(dev->vkDev, dev->pipelineCache, 1, &pipelineCreateInfo, NULL, &surf->pipe_slug_SRC));
+
+    blendAttachmentState.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    blendAttachmentState.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    VK_CHECK_RESULT(
+        vkCreateGraphicsPipelines(dev->vkDev, dev->pipelineCache, 1, &pipelineCreateInfo, NULL, &surf->pipe_slug_ADD));
+
+    blendAttachmentState                 = savedBlend;
+    shaderStages[0].module               = modVert;
+    shaderStages[1].module               = modFrag;
+    pipelineCreateInfo.pVertexInputState = &vertexInputState;
+
+    vkDestroyShaderModule(dev->vkDev, modSlugVert, NULL);
+    vkDestroyShaderModule(dev->vkDev, modSlugFrag, NULL);
+#endif
+
 #ifdef VKVG_WIRED_DEBUG
     blendAttachmentState.blendEnable    = VK_TRUE;
     blendAttachmentState.colorBlendOp   = VK_BLEND_OP_ADD;
@@ -628,6 +702,13 @@ surface_class* _create_surface_class (VkvgDevice dev, VkFormat format, VkSampleC
     vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipe_CLEAR, "PL draw Clear");
     vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipe_SRC, "PL draw Source");
     vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipe_ADD, "PL draw Add");
+#ifdef VKVG_USE_SLUG
+    vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipe_slug_OVER, "PL slug Over");
+    vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipe_slug_SUB, "PL slug Substract");
+    vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipe_slug_CLEAR, "PL slug Clear");
+    vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipe_slug_SRC, "PL slug Source");
+    vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipe_slug_ADD, "PL slug Add");
+#endif
 #endif
 
     atomic_init(&surf->references, 1);
@@ -657,6 +738,13 @@ void _destroy_surface_class (surface_class* surf) {
     vkDestroyPipeline(dev->vkDev, surf->pipe_CLEAR, NULL);
     vkDestroyPipeline(dev->vkDev, surf->pipe_SRC, NULL);
     vkDestroyPipeline(dev->vkDev, surf->pipe_ADD, NULL);
+#ifdef VKVG_USE_SLUG
+    vkDestroyPipeline(dev->vkDev, surf->pipe_slug_OVER, NULL);
+    vkDestroyPipeline(dev->vkDev, surf->pipe_slug_SUB, NULL);
+    vkDestroyPipeline(dev->vkDev, surf->pipe_slug_CLEAR, NULL);
+    vkDestroyPipeline(dev->vkDev, surf->pipe_slug_SRC, NULL);
+    vkDestroyPipeline(dev->vkDev, surf->pipe_slug_ADD, NULL);
+#endif
 
 #ifdef VKVG_WIRED_DEBUG
     vkDestroyPipeline(dev->vkDev, surf->pipelineWired, NULL);

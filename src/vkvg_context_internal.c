@@ -236,7 +236,94 @@ void _create_vertices_buff(VkvgContext ctx) {
                     ctx->sizeVBO * sizeof(Vertex), &ctx->vertices, true);
     vkh_buffer_init(ctx->dev->vkhDev, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VKH_MEMORY_USAGE_CPU_TO_GPU,
                     ctx->sizeIBO * sizeof(VKVG_IBO_INDEX_TYPE), &ctx->indices, true);
+#ifdef VKVG_USE_SLUG
+    vkh_buffer_init(ctx->dev->vkhDev, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VKH_MEMORY_USAGE_CPU_TO_GPU,
+                    ctx->sizeSlugVBO * sizeof(SlugVertex), &ctx->slugVertices, true);
+    vkh_buffer_init(ctx->dev->vkhDev, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VKH_MEMORY_USAGE_CPU_TO_GPU,
+                    ctx->sizeSlugIBO * sizeof(VKVG_IBO_INDEX_TYPE), &ctx->slugIndices, true);
+#endif
 }
+#ifdef VKVG_USE_SLUG
+static void _resize_slug_vertex_cache(VkvgContext ctx, uint32_t newSize) {
+    SlugVertex* tmp = (SlugVertex*)realloc(ctx->slugVertexCache, (size_t)newSize * sizeof(SlugVertex));
+    if (!tmp) {
+        ctx->status = VKVG_STATUS_NO_MEMORY;
+        return;
+    }
+    ctx->slugVertexCache  = tmp;
+    ctx->sizeSlugVertices = newSize;
+}
+static void _resize_slug_index_cache(VkvgContext ctx, uint32_t newSize) {
+    VKVG_IBO_INDEX_TYPE* tmp =
+        (VKVG_IBO_INDEX_TYPE*)realloc(ctx->slugIndexCache, (size_t)newSize * sizeof(VKVG_IBO_INDEX_TYPE));
+    if (!tmp) {
+        ctx->status = VKVG_STATUS_NO_MEMORY;
+        return;
+    }
+    ctx->slugIndexCache  = tmp;
+    ctx->sizeSlugIndices = newSize;
+}
+void _ensure_slug_vertex_cache_size(VkvgContext ctx, uint32_t addedVerticesCount) {
+    if (ctx->sizeSlugVertices - ctx->slugVertCount > VKVG_ARRAY_THRESHOLD + addedVerticesCount)
+        return;
+    uint32_t newSize = ctx->sizeSlugVertices + addedVerticesCount;
+    uint32_t modulo  = addedVerticesCount % VKVG_VBO_SIZE;
+    if (modulo > 0)
+        newSize += VKVG_VBO_SIZE - modulo;
+    _resize_slug_vertex_cache(ctx, newSize);
+}
+void _ensure_slug_index_cache_size(VkvgContext ctx, uint32_t addedIndicesCount) {
+    if (ctx->sizeSlugIndices - ctx->slugIndCount > VKVG_ARRAY_THRESHOLD + addedIndicesCount)
+        return;
+    uint32_t newSize = ctx->sizeSlugIndices + addedIndicesCount;
+    uint32_t modulo  = addedIndicesCount % VKVG_IBO_SIZE;
+    if (modulo > 0)
+        newSize += VKVG_IBO_SIZE - modulo;
+    _resize_slug_index_cache(ctx, newSize);
+}
+void _add_slug_tri_indices_for_rect(VkvgContext ctx, VKVG_IBO_INDEX_TYPE i) {
+    if (ctx->sizeSlugIndices - VKVG_ARRAY_THRESHOLD <= ctx->slugIndCount + 6u)
+        _resize_slug_index_cache(ctx, ctx->sizeSlugIndices * 2u);
+    if (ctx->status)
+        return;
+    VKVG_IBO_INDEX_TYPE* inds = &ctx->slugIndexCache[ctx->slugIndCount];
+    inds[0]                   = i;
+    inds[1]                   = i + 2;
+    inds[2]                   = i + 1;
+    inds[3]                   = i + 1;
+    inds[4]                   = i + 2;
+    inds[5]                   = i + 3;
+    ctx->slugIndCount += 6;
+}
+static void _resize_slug_vbo(VkvgContext ctx, uint32_t new_size) {
+    if (!_wait_ctx_flush_end(ctx))
+        return;
+    ctx->sizeSlugVBO = new_size;
+    uint32_t mod     = ctx->sizeSlugVBO % VKVG_VBO_SIZE;
+    if (mod > 0)
+        ctx->sizeSlugVBO += VKVG_VBO_SIZE - mod;
+    vkh_buffer_resize(&ctx->slugVertices, ctx->sizeSlugVBO * sizeof(SlugVertex), true);
+}
+static void _resize_slug_ibo(VkvgContext ctx, size_t new_size) {
+    if (!_wait_ctx_flush_end(ctx))
+        return;
+    ctx->sizeSlugIBO = (uint32_t)new_size;
+    uint32_t mod     = ctx->sizeSlugIBO % VKVG_IBO_SIZE;
+    if (mod > 0)
+        ctx->sizeSlugIBO += VKVG_IBO_SIZE - mod;
+    vkh_buffer_resize(&ctx->slugIndices, ctx->sizeSlugIBO * sizeof(VKVG_IBO_INDEX_TYPE), true);
+}
+void _check_slug_vao_size(VkvgContext ctx) {
+    if (ctx->slugVertCount > ctx->sizeSlugVBO || ctx->slugIndCount > ctx->sizeSlugIBO) {
+        if (ctx->cmdStarted)
+            _flush_cmd_until_vx_base(ctx);
+        if (ctx->slugVertCount > ctx->sizeSlugVBO)
+            _resize_slug_vbo(ctx, ctx->sizeSlugVertices);
+        if (ctx->slugIndCount > ctx->sizeSlugIBO)
+            _resize_slug_ibo(ctx, ctx->sizeSlugIndices);
+    }
+}
+#endif
 void _resize_vbo(VkvgContext ctx, uint32_t new_size) {
     if (!_wait_ctx_flush_end(ctx)) // wait previous cmd if not completed
         return;
@@ -504,6 +591,27 @@ void _flush_vertices_caches_until_vertex_base(VkvgContext ctx) {
 
     ctx->curVertOffset = 0;
     ctx->curIndStart   = 0;
+
+#ifdef VKVG_USE_SLUG
+    if (ctx->slugCurVertOffset > 0)
+        memcpy(vkh_buffer_get_mapped_pointer(&ctx->slugVertices), ctx->slugVertexCache,
+               ctx->slugCurVertOffset * sizeof(SlugVertex));
+    if (ctx->slugCurIndStart > 0)
+        memcpy(vkh_buffer_get_mapped_pointer(&ctx->slugIndices), ctx->slugIndexCache,
+               ctx->slugCurIndStart * sizeof(VKVG_IBO_INDEX_TYPE));
+
+    ctx->slugVertCount -= ctx->slugCurVertOffset;
+    ctx->slugIndCount -= ctx->slugCurIndStart;
+    if (ctx->slugVertCount > 0)
+        memmove(ctx->slugVertexCache, &ctx->slugVertexCache[ctx->slugCurVertOffset],
+                ctx->slugVertCount * sizeof(SlugVertex));
+    if (ctx->slugIndCount > 0)
+        memmove(ctx->slugIndexCache, &ctx->slugIndexCache[ctx->slugCurIndStart],
+                ctx->slugIndCount * sizeof(VKVG_IBO_INDEX_TYPE));
+
+    ctx->slugCurVertOffset = 0;
+    ctx->slugCurIndStart   = 0;
+#endif
 }
 // copy vertex and index caches to the vbo and ibo vkbuffers used by gpu for drawing
 // current running cmd has to be completed to free usage of those
@@ -515,6 +623,17 @@ void _flush_vertices_caches(VkvgContext ctx) {
     memcpy(vkh_buffer_get_mapped_pointer(&ctx->indices), ctx->indexCache, ctx->indCount * sizeof(VKVG_IBO_INDEX_TYPE));
 
     ctx->vertCount = ctx->indCount = ctx->curIndStart = ctx->curVertOffset = 0;
+
+#ifdef VKVG_USE_SLUG
+    if (ctx->slugVertCount > 0)
+        memcpy(vkh_buffer_get_mapped_pointer(&ctx->slugVertices), ctx->slugVertexCache,
+               ctx->slugVertCount * sizeof(SlugVertex));
+    if (ctx->slugIndCount > 0)
+        memcpy(vkh_buffer_get_mapped_pointer(&ctx->slugIndices), ctx->slugIndexCache,
+               ctx->slugIndCount * sizeof(VKVG_IBO_INDEX_TYPE));
+
+    ctx->slugVertCount = ctx->slugIndCount = ctx->slugCurIndStart = ctx->slugCurVertOffset = 0;
+#endif
 }
 // this func expect cmdStarted to be true
 void _end_render_pass(VkvgContext ctx) {
@@ -542,41 +661,65 @@ void _check_vao_size(VkvgContext ctx) {
 
 // stroke and non-zero draw call for solid color flush
 void _emit_draw_cmd_undrawn_vertices(VkvgContext ctx) {
-    if (ctx->indCount == ctx->curIndStart)
-        return;
+    if (ctx->indCount > ctx->curIndStart) {
+        _check_vao_size(ctx);
 
-    _check_vao_size(ctx);
-
-    _ensure_renderpass_is_started(ctx);
+        _ensure_renderpass_is_started(ctx);
+#ifdef VKVG_USE_SLUG
+        _ensure_main_pipeline_bound(ctx);
+#endif
 
 #ifdef VKVG_WIRED_DEBUG
-    if (vkvg_wired_debug & vkvg_wired_debug_mode_normal)
-        CmdDrawIndexed(ctx->cmd, ctx->indCount - ctx->curIndStart, 1, ctx->curIndStart, (int32_t)ctx->curVertOffset, 0);
-    if (vkvg_wired_debug & vkvg_wired_debug_mode_lines) {
-        CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->pSurf->dev->pipelineLineList);
-        CmdDrawIndexed(ctx->cmd, ctx->indCount - ctx->curIndStart, 1, ctx->curIndStart, (int32_t)ctx->curVertOffset, 0);
-    }
-    if (vkvg_wired_debug & vkvg_wired_debug_mode_points) {
-        CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->pSurf->dev->pipelineWired);
-        CmdDrawIndexed(ctx->cmd, ctx->indCount - ctx->curIndStart, 1, ctx->curIndStart, (int32_t)ctx->curVertOffset, 0);
-    }
-    if (vkvg_wired_debug & vkvg_wired_debug_mode_both)
-        CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->pSurf->dev->pipe_OVER);
+        if (vkvg_wired_debug & vkvg_wired_debug_mode_normal)
+            CmdDrawIndexed(ctx->cmd, ctx->indCount - ctx->curIndStart, 1, ctx->curIndStart, (int32_t)ctx->curVertOffset, 0);
+        if (vkvg_wired_debug & vkvg_wired_debug_mode_lines) {
+            CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->pSurf->dev->pipelineLineList);
+            CmdDrawIndexed(ctx->cmd, ctx->indCount - ctx->curIndStart, 1, ctx->curIndStart, (int32_t)ctx->curVertOffset, 0);
+        }
+        if (vkvg_wired_debug & vkvg_wired_debug_mode_points) {
+            CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->pSurf->dev->pipelineWired);
+            CmdDrawIndexed(ctx->cmd, ctx->indCount - ctx->curIndStart, 1, ctx->curIndStart, (int32_t)ctx->curVertOffset, 0);
+        }
+        if (vkvg_wired_debug & vkvg_wired_debug_mode_both)
+            CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->pSurf->dev->pipe_OVER);
 #else
-    CmdDrawIndexed(ctx->cmd, ctx->indCount - ctx->curIndStart, 1, ctx->curIndStart, (int32_t)ctx->curVertOffset, 0);
+        CmdDrawIndexed(ctx->cmd, ctx->indCount - ctx->curIndStart, 1, ctx->curIndStart, (int32_t)ctx->curVertOffset, 0);
 #endif
-    LOG(VKVG_LOG_INFO,
-        "RECORD DRAW CMD: ctx = %p; vertices = %d; indices = %d (vxOff = %d idxStart = %d idxTot = %d )\n", ctx,
-        ctx->vertCount - ctx->curVertOffset, ctx->indCount - ctx->curIndStart, ctx->curVertOffset, ctx->curIndStart,
-        ctx->indCount);
+        LOG(VKVG_LOG_INFO,
+            "RECORD DRAW CMD: ctx = %p; vertices = %d; indices = %d (vxOff = %d idxStart = %d idxTot = %d )\n", ctx,
+            ctx->vertCount - ctx->curVertOffset, ctx->indCount - ctx->curIndStart, ctx->curVertOffset, ctx->curIndStart,
+            ctx->indCount);
 
-    ctx->curIndStart   = ctx->indCount;
-    ctx->curVertOffset = ctx->vertCount;
+        ctx->curIndStart   = ctx->indCount;
+        ctx->curVertOffset = ctx->vertCount;
+    }
+#ifdef VKVG_USE_SLUG
+    if (ctx->slugIndCount > ctx->slugCurIndStart) {
+        _check_slug_vao_size(ctx);
+
+        _ensure_renderpass_is_started(ctx);
+        _ensure_slug_pipeline_bound(ctx);
+
+        CmdDrawIndexed(ctx->cmd, ctx->slugIndCount - ctx->slugCurIndStart, 1, ctx->slugCurIndStart,
+                       (int32_t)ctx->slugCurVertOffset, 0);
+        LOG(VKVG_LOG_INFO,
+            "RECORD SLUG DRAW CMD: ctx = %p; vertices = %d; indices = %d (vxOff = %d idxStart = %d idxTot = %d )\n",
+            ctx, ctx->slugVertCount - ctx->slugCurVertOffset, ctx->slugIndCount - ctx->slugCurIndStart,
+            ctx->slugCurVertOffset, ctx->slugCurIndStart, ctx->slugIndCount);
+
+        ctx->slugCurIndStart   = ctx->slugIndCount;
+        ctx->slugCurVertOffset = ctx->slugVertCount;
+    }
+#endif
 }
 // preflush vertices with drawcommand already emited
 void _flush_cmd_until_vx_base(VkvgContext ctx) {
     _end_render_pass(ctx);
-    if (ctx->curVertOffset > 0) {
+    if (ctx->curVertOffset > 0
+#ifdef VKVG_USE_SLUG
+        || ctx->slugCurVertOffset > 0
+#endif
+    ) {
         LOG(VKVG_LOG_INFO, "FLUSH UNTIL VX BASE CTX: ctx = %p; vertices = %d; indices = %d\n", ctx, ctx->vertCount,
             ctx->indCount);
         _flush_vertices_caches_until_vertex_base(ctx);
@@ -596,8 +739,74 @@ void _flush_cmd_buff(VkvgContext ctx) {
     _wait_and_submit_cmd(ctx);
 }
 
+#ifdef VKVG_USE_SLUG
+void _ensure_main_buffers_bound(VkvgContext ctx) {
+    if (ctx->mainBuffersBound)
+        return;
+    VkDeviceSize offsets = 0;
+    CmdBindVertexBuffers(ctx->cmd, 0, 1, &ctx->vertices.buffer, &offsets);
+    CmdBindIndexBuffer(ctx->cmd, ctx->indices.buffer, 0, VKVG_VK_INDEX_TYPE);
+    ctx->mainBuffersBound = true;
+}
+
+void _ensure_main_pipeline_bound(VkvgContext ctx) {
+    if (ctx->activePipeKind != VKVG_PIPE_MAIN && ctx->activePipeKind != VKVG_PIPE_MAIN_CUSTOM) {
+        _bind_draw_pipeline(ctx);
+        CmdSetStencilReference(ctx->cmd, VK_STENCIL_FRONT_AND_BACK, ctx->curClipRef);
+    }
+}
+
+void _ensure_slug_pipeline_bound(VkvgContext ctx) {
+    VkDescriptorSet curFontDs = ctx->dev->fontCache->dsFont;
+    if (ctx->boundFontDs != curFontDs) {
+        CmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->dev->pipelineLayout, 0, 1, &curFontDs, 0,
+                              NULL);
+        ctx->boundFontDs = curFontDs;
+    }
+    if (ctx->activePipeKind != VKVG_PIPE_SLUG) {
+        VkPipeline pl = ctx->pSurf->surfClass->pipe_slug_OVER;
+        switch (ctx->curOperator) {
+        case VKVG_OPERATOR_OVER:
+            pl = ctx->pSurf->surfClass->pipe_slug_OVER;
+            break;
+        case VKVG_OPERATOR_SOURCE:
+            pl = ctx->pSurf->surfClass->pipe_slug_SRC;
+            break;
+        case VKVG_OPERATOR_ADD:
+            pl = ctx->pSurf->surfClass->pipe_slug_ADD;
+            break;
+        case VKVG_OPERATOR_CLEAR:
+            pl = ctx->pSurf->surfClass->pipe_slug_CLEAR;
+            break;
+        case VKVG_OPERATOR_DIFFERENCE:
+            pl = ctx->pSurf->surfClass->pipe_slug_SUB;
+            break;
+        default:
+            pl = ctx->pSurf->surfClass->pipe_slug_OVER;
+            break;
+        }
+        CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl);
+        CmdSetStencilReference(ctx->cmd, VK_STENCIL_FRONT_AND_BACK, ctx->curClipRef);
+        VkDeviceSize offsets = 0;
+        CmdBindVertexBuffers(ctx->cmd, 0, 1, &ctx->slugVertices.buffer, &offsets);
+        CmdBindIndexBuffer(ctx->cmd, ctx->slugIndices.buffer, 0, VKVG_VK_INDEX_TYPE);
+        ctx->mainBuffersBound = false;
+        ctx->activePipeKind   = VKVG_PIPE_SLUG;
+    }
+}
+
+void _flush_pending_slug_draws(VkvgContext ctx) {
+    if (ctx->slugIndCount > ctx->slugCurIndStart)
+        _emit_draw_cmd_undrawn_vertices(ctx);
+}
+#endif
+
 // bind correct draw pipeline depending on current OPERATOR
 void _bind_draw_pipeline(VkvgContext ctx) {
+#ifdef VKVG_USE_SLUG
+    _ensure_main_buffers_bound(ctx);
+    ctx->activePipeKind = VKVG_PIPE_MAIN;
+#endif
     switch (ctx->curOperator) {
     case VKVG_OPERATOR_OVER:
         CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->pSurf->surfClass->pipe_OVER);
@@ -673,6 +882,12 @@ void _start_cmd_for_render_pass2(VkvgContext ctx, bool bindPL) {
         }
     }
     CmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->dev->pipelineLayout, 0, 3, dss, 1, &offset);
+
+#ifdef VKVG_USE_SLUG
+    ctx->mainBuffersBound = true;
+    ctx->boundFontDs      = dss[0];
+    ctx->activePipeKind   = VKVG_PIPE_NONE;
+#endif
 
     if (bindPL) {
         _bind_draw_pipeline(ctx);
@@ -844,6 +1059,12 @@ void _release_context_ressources(VkvgContext ctx) {
 
     vkh_buffer_reset(&ctx->indices);
     vkh_buffer_reset(&ctx->vertices);
+#ifdef VKVG_USE_SLUG
+    vkh_buffer_reset(&ctx->slugIndices);
+    vkh_buffer_reset(&ctx->slugVertices);
+    free(ctx->slugVertexCache);
+    free(ctx->slugIndexCache);
+#endif
 
     //vkh_image_destroy(ctx->fontCacheImg);
     // TODO:check this for source counter
@@ -1512,6 +1733,9 @@ void _elliptic_arc(VkvgContext ctx, float x1, float y1, float x2, float y2, bool
 
 // Even-Odd inside test with stencil buffer implementation.
 void _poly_fill(VkvgContext ctx, vec4* bounds) {
+#ifdef VKVG_USE_SLUG
+    _flush_pending_slug_draws(ctx);
+#endif
     // we anticipate the check for vbo buffer size, ibo is not used in poly_fill
     // the polyfill emit a single vertex for each point in the path.
     if (ctx->sizeVBO - VKVG_ARRAY_THRESHOLD < ctx->vertCount + ctx->pointCount) {
@@ -1540,6 +1764,10 @@ void _poly_fill(VkvgContext ctx, vec4* bounds) {
             _update_push_constants(ctx);
     }
 
+#ifdef VKVG_USE_SLUG
+    _ensure_main_buffers_bound(ctx);
+    ctx->activePipeKind = VKVG_PIPE_MAIN_CUSTOM;
+#endif
     CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->pSurf->surfClass->pipelinePolyFill);
     CmdSetStencilReference(ctx->cmd, VK_STENCIL_FRONT_AND_BACK, ctx->curClipRef);
 

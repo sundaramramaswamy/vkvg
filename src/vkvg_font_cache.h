@@ -11,15 +11,32 @@
 #include "vkh_buffer.h"
 #include "rwlock.h"
 
-#ifdef VKVG_USE_FREETYPE
-#include <ft2build.h>
-#include FT_FREETYPE_H
-#include FT_SIZES_H
-#include FT_MULTIPLE_MASTERS_H
-#if defined(VKVG_LCD_FONT_FILTER) && defined(FT_CONFIG_OPTION_SUBPIXEL_RENDERING)
-#include <freetype/ftlcdfil.h>
-#endif
-#define FT_CHECK_RESULT(f)                                                                                             \
+#ifdef VKVG_USE_SLUG
+#  if defined(__has_include)
+#    if __has_include(<hb.h>)
+#      include <hb.h>
+#      include <hb-gpu.h>
+#      include <hb-ot.h>
+#    else
+#      include <harfbuzz/hb.h>
+#      include <harfbuzz/hb-gpu.h>
+#      include <harfbuzz/hb-ot.h>
+#    endif
+#  else
+#    include <hb.h>
+#    include <hb-gpu.h>
+#    include <hb-ot.h>
+#  endif
+#else
+#  ifdef VKVG_USE_FREETYPE
+#    include <ft2build.h>
+#    include FT_FREETYPE_H
+#    include FT_SIZES_H
+#    include FT_MULTIPLE_MASTERS_H
+#    if defined(VKVG_LCD_FONT_FILTER) && defined(FT_CONFIG_OPTION_SUBPIXEL_RENDERING)
+#      include <freetype/ftlcdfil.h>
+#    endif
+#    define FT_CHECK_RESULT(f)                                                                                         \
     {                                                                                                                  \
         FT_Error res = (f);                                                                                            \
         if (res != 0) {                                                                                                \
@@ -27,12 +44,17 @@
             assert(res == 0);                                                                                          \
         }                                                                                                              \
     }
-#else
-#include "stb_truetype.h"
-#endif
+#  else
+#    include "stb_truetype.h"
+#  endif
 
-#ifdef VKVG_USE_HARFBUZZ
-#include <harfbuzz/hb.h>
+#  ifdef VKVG_USE_HARFBUZZ
+#    if defined(__has_include) && __has_include(<hb.h>)
+#      include <hb.h>
+#    else
+#      include <harfbuzz/hb.h>
+#    endif
+#  endif
 #endif
 
 #ifdef VKVG_USE_FONTCONFIG
@@ -43,6 +65,16 @@
 #define FONT_CACHE_INIT_LAYERS  2
 #define FONT_FILE_NAME_MAX_SIZE 1024
 #define FONT_NAME_MAX_SIZE      128
+
+#define SLUG_GLYPH_PAGE_SHIFT   8
+#define SLUG_GLYPH_PAGE_SIZE    (1u << SLUG_GLYPH_PAGE_SHIFT)
+#define SLUG_GLYPH_PAGE_MASK    (SLUG_GLYPH_PAGE_SIZE - 1u)
+#ifndef VKVG_SLUG_ATLAS_INIT_TEXELS
+#define VKVG_SLUG_ATLAS_INIT_TEXELS (64u * 1024u)
+#endif
+#ifndef VKVG_SLUG_STAGING_INIT_BYTES
+#define VKVG_SLUG_STAGING_INIT_BYTES (256u * 1024u)
+#endif
 
 typedef struct _cache_line_t       *CacheLine;
 typedef struct _vkvg_font_buffer_t *FontBuffer;
@@ -58,6 +90,27 @@ typedef struct _font_var_t {
 #endif
 } font_var_t;
 
+#ifdef VKVG_USE_SLUG
+/**
+ * @brief Size-independent cached Slug glyph record in the device RGBA16I curve atlas.
+ */
+typedef struct _slug_glyph_t {
+    uint32_t           texel_offset; /**< Starting texel offset in the RGBA16I atlas. */
+    hb_glyph_extents_t extents;      /**< Glyph ink extents in upem (Y-up). */
+    bool               valid;        /**< True when cached (either curve-uploaded or empty). */
+    bool               is_empty;     /**< True when glyph has no outline ink (e.g. space). */
+    bool               failed;       /**< True if encoding failed to prevent repeated work. */
+} slug_glyph_t;
+
+/**
+ * @brief Retired GPU atlas buffer/view/descriptor set retained until device destruction.
+ */
+typedef struct _slug_retired_atlas_t {
+    vkh_buffer_t    buffer;
+    VkBufferView    view;
+    VkDescriptorSet ds;
+} slug_retired_atlas_t;
+#else
 // texture coordinates of one character in font cache array texture.
 typedef struct _glyph_ref {
     CacheLine   line;       /* glyph bitmap ref, if null, glyph is not in cache */
@@ -78,12 +131,13 @@ typedef struct _cache_line_t {
     int      height;   /* Height of current line pointed by this structure in pixel */
     FontSize fontSize; /* True after font destroy, may be reused for another font */
 } cache_line_t;
+#endif
 
 DIAGNOSTIC_DISABLE_UNUSED
 
+#ifndef VKVG_USE_SLUG
 CTOR_ARRAY(CacheLine)
 ARRAY_DEL_ELT(CacheLine)
-CTOR_ARRAY(uint64_t)
 CTOR_ARRAY(FontSize)
 ARRAY_DEL_ELT(FontSize)
 
@@ -94,6 +148,8 @@ typedef struct _cache_page_t {
 } cache_page_t;
 
 CTOR_ARRAY(cache_page_t)
+#endif
+CTOR_ARRAY(uint64_t)
 
 /* Font identification structure */
 typedef struct _vkvg_font_face_t{
@@ -101,20 +157,30 @@ typedef struct _vkvg_font_face_t{
     FontBuffer      fontBuffer;
     array_uint64_t  queryHashes;
     int             faceIndex;
-#ifdef VKVG_USE_FREETYPE
+#if defined(VKVG_USE_SLUG)
+    hb_face_t*      hb_face;
+    hb_font_t*      hb_font;    /**< HarfBuzz font kept at default upem scale. */
+    uint32_t        upem;
+    uint32_t        glyphCount;
+    char            familyName[FONT_NAME_MAX_SIZE];
+    slug_glyph_t**  slugPages;
+    uint32_t        slugPageCount;
+#else
+#  ifdef VKVG_USE_FREETYPE
     FT_Face         face;     /* FreeType face*/
     signed long*    coords;   /* Active coordinates for variable fonts */
     unsigned int    numAxis;  /* face axis count */
-#else
+#  else
     stbtt_fontinfo  stbInfo; /* stb_truetype structure */
     int             ascent;  /* unscalled stb font metrics */
     int             descent;
     int             lineGap;
-#endif
-#ifdef VKVG_USE_HARFBUZZ
+#  endif
+#  ifdef VKVG_USE_HARFBUZZ
     hb_face_t*      hb_face;
-#endif
+#  endif
     array_FontSize  sizes;   /* loaded font size array */
+#endif
 } vkvg_font_face_t;
 
 CTOR_ARRAY(FontFace)
@@ -135,6 +201,7 @@ ARRAY_DEL_ELT(FontBuffer)
 
 DIAGNOSTIC_RESTORE_UNUSED
 
+#ifndef VKVG_USE_SLUG
 typedef struct _vkvg_font_size_t {
     FontFace        face;
     uint32_t        pxSize;     // self computed pix size from pt with surface dpy used for size matching.
@@ -155,16 +222,37 @@ typedef struct _vkvg_font_size_t {
     int             penX;       /* Current X in cache for next char addition */
     float           height;     /* Height in pixel */
 } vkvg_font_size_t;
+#endif
 
 // Font cache global structure, entry point for all font related operations.
 typedef struct _font_cache_t {
+#ifdef VKVG_USE_SLUG
+    hb_gpu_draw_t*        slugEncoder;
+    VkCommandBuffer       cmd;
+    vkh_buffer_t          buff;              /**< Host-mapped staging buffer for curve blobs. */
+    uint32_t              stagingSize;
+    uint32_t              stagingUsed;
+    vkh_buffer_t          slugBuffer;        /**< GPU RGBA16I curve atlas buffer. */
+    VkBufferView          slugBufferView;    /**< VK_FORMAT_R16G16B16A16_SINT view over slugBuffer. */
+    uint32_t              slugCapacityTexels;
+    uint32_t              slugUsedTexels;
+    VkBufferCopy*         pendingCopies;
+    uint32_t              pendingCopiesCount;
+    uint32_t              pendingCopiesCap;
+    VkDescriptorPool      descriptorPool;
+    VkDescriptorSet       dsFont;
+    slug_retired_atlas_t* retiredAtlases;
+    uint32_t              retiredAtlasCount;
+    uint32_t              retiredAtlasCap;
+    VkFence               uploadFence;
+    rwlock_t              rwlock;
+    array_FontBuffer      fontBuffers;
+#else
 #ifdef VKVG_USE_FREETYPE
     FT_Library library; /* FreeType library*/
-#else
 #endif
 #ifdef VKVG_USE_FONTCONFIG
     FcConfig*       config;       /* Font config, used to find font files by font names*/
-    //FcPattern*      fcPattern;  /* patter used for all Font config queries */
     FcObjectSet*    fcReqElts;    /* Font config requested metadata elements */
 #endif
 
@@ -188,10 +276,13 @@ typedef struct _font_cache_t {
     array_FontBuffer     fontBuffers;
     array_cache_page_t   texPages;
     atomic_uint_fast64_t tick;    /* page age tick */
+#endif
 } font_cache_t;
 
 vkvg_inline const char* get_face_family_name (FontFace face) {
-#ifdef VKVG_USE_FREETYPE
+#if defined(VKVG_USE_SLUG)
+    return face ? face->familyName : "";
+#elif defined(VKVG_USE_FREETYPE)
     return face->face->family_name;
 #else
     int length = 0;
@@ -207,6 +298,29 @@ void _font_cache_text_extents(VkvgContext ctx, const char* text, int length, vkv
 void _font_cache_font_extents(VkvgContext ctx, vkvg_font_extents_t* extents);
 void _font_cache_update_context_descset(VkvgContext ctx);
 
+#ifdef VKVG_USE_SLUG
+/**
+ * @brief Create or reuse a FontFace from an in-memory font buffer (copied internally).
+ */
+bool try_create_font_face_from_memory(VkvgDevice dev, const void* data, size_t size, int faceIndex,
+                                      FontFace *const face);
+/**
+ * @brief Render positioned glyph IDs into @p ctx using an explicit face and user-space font size.
+ */
+void _slug_emit_glyph_run(VkvgContext ctx, FontFace face, float fontSize, const vkvg_glyph_pos_t* glyphs, uint32_t count);
+/**
+ * @brief Render positioned glyph IDs into @p ctx using the active font and color via Slug.
+ */
+void _slug_show_glyphs(VkvgContext ctx, const vkvg_glyph_pos_t* glyphs, uint32_t count);
+/**
+ * @brief Ensure all @p gids in @p face are encoded and uploaded to the GPU Slug curve atlas.
+ */
+bool _slug_ensure_glyphs_cached(VkvgDevice dev, FontFace face, const uint32_t* gids, uint32_t count);
+/**
+ * @brief Lookup a cached Slug glyph record (must be valid after _slug_ensure_glyphs_cached).
+ */
+const slug_glyph_t* _slug_lookup_glyph(FontFace face, uint32_t gid);
+#else
 static inline void _font_cache_touch_page(font_cache_t *cache, cache_page_t *page) {
     uint64_t now = atomic_fetch_add_explicit(&cache->tick, 1, memory_order_relaxed) + 1;
     atomic_store_explicit(&page->lastUse, now, memory_order_relaxed);
@@ -215,10 +329,11 @@ static inline void _font_cache_touch_page(font_cache_t *cache, cache_page_t *pag
 glyph_ref get_cached_glyph (VkvgDevice dev, FontSize font, uint32_t gIndex);
 glyph_ref _put_glyph_in_cache(VkvgDevice dev, FontSize font, uint32_t gindex);
 void _flush_chars_to_tex(FontSize f);
+bool try_get_or_create_font_size (VkvgContext ctx, VkvgFont font);
+void _font_size_destroy (FontSize font);
+#endif
 
 bool try_create_font_face_from_path (VkvgDevice dev, const char *fontFile, int faceIndex, FontFace *const face);
 bool try_get_or_create_font_face_from_query (VkvgDevice dev, const char* queryString, FontFace *const face,
                                             font_var_t** pCoords);
-bool try_get_or_create_font_size (VkvgContext ctx, VkvgFont font);
-void _font_size_destroy (FontSize font);
 #endif

@@ -19,6 +19,9 @@ typedef struct _vkvg_font_t {
 
     FontFace        face;
     VkvgDevice      dev;        // to access font cache when required
+#if defined(VKVG_USE_SLUG)
+    float           pointSize;  /**< Font size in points (user-space height at 72 DPI). */
+#else
 #ifdef VKVG_USE_FREETYPE
     FT_F26Dot6      ptSize;     /* Font size in Point as fixed float 26.6 */
     //font_var_t*     coords;     // font variation coordinates
@@ -28,6 +31,7 @@ typedef struct _vkvg_font_t {
     FontSize        curSize;
     bool            hasScale;
     float           scale;    /* scale factor for the given size */
+#endif
 } vkvg_font_t;
 
 #endif

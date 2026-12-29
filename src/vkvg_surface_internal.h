@@ -24,6 +24,13 @@ typedef struct _surface_class {
     VkPipeline      pipe_CLEAR;                /**< clear operator */
     VkPipeline      pipe_SRC;                  /**< source (copy) operator */
     VkPipeline      pipe_ADD;                  /**< additive operator */
+#ifdef VKVG_USE_SLUG
+    VkPipeline      pipe_slug_OVER;            /**< Slug text OVER pipeline */
+    VkPipeline      pipe_slug_SUB;             /**< Slug text SUBTRACT pipeline */
+    VkPipeline      pipe_slug_CLEAR;           /**< Slug text CLEAR pipeline */
+    VkPipeline      pipe_slug_SRC;             /**< Slug text SOURCE pipeline */
+    VkPipeline      pipe_slug_ADD;             /**< Slug text ADD pipeline */
+#endif
     VkPipeline      pipelinePolyFill;          /**< even-odd polygon filling first step */
     VkPipeline      pipelineClipping;          /**< draw on stencil to update clipping regions */
     VkPipeline      pipelineClipEvenOdd;       /**< promote even-odd fill bit into clip depth */

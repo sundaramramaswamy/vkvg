@@ -44,6 +44,12 @@ void _init_ctx(VkvgContext ctx) {
     ctx->cmdStarted                = false;
     ctx->curClipState              = vkvg_clip_state_none;
     ctx->vertCount = ctx->indCount = ctx->curVertOffset = ctx->curIndStart = 0;
+#ifdef VKVG_USE_SLUG
+    ctx->slugVertCount = ctx->slugIndCount = ctx->slugCurVertOffset = ctx->slugCurIndStart = 0;
+    ctx->activePipeKind   = VKVG_PIPE_NONE;
+    ctx->mainBuffersBound = false;
+    ctx->boundFontDs      = VK_NULL_HANDLE;
+#endif
     ctx->pushCstDirty              = true;
     ctx->extSyncActive             = false;
     ctx->extMidFrameSubmitted      = false;
@@ -128,6 +134,24 @@ VkvgContext vkvg_create(VkvgSurface surf) {
     ctx->vertexCache = (Vertex*)malloc(ctx->sizeVertices * sizeof(Vertex));
     ctx->indexCache  = (VKVG_IBO_INDEX_TYPE*)malloc(ctx->sizeIndices * sizeof(VKVG_IBO_INDEX_TYPE));
 
+#ifdef VKVG_USE_SLUG
+    ctx->sizeSlugVertices = ctx->sizeSlugVBO = VKVG_VBO_SIZE;
+    ctx->sizeSlugIndices  = ctx->sizeSlugIBO = VKVG_IBO_SIZE;
+    ctx->slugVertexCache  = (SlugVertex*)malloc(ctx->sizeSlugVertices * sizeof(SlugVertex));
+    ctx->slugIndexCache   = (VKVG_IBO_INDEX_TYPE*)malloc(ctx->sizeSlugIndices * sizeof(VKVG_IBO_INDEX_TYPE));
+    if (!ctx->slugVertexCache || !ctx->slugIndexCache) {
+        free(ctx->slugVertexCache);
+        free(ctx->slugIndexCache);
+        free(ctx->points);
+        free(ctx->pathes);
+        free(ctx->vertexCache);
+        free(ctx->indexCache);
+        free(ctx);
+        LOGE("CREATE context failed, no memory\n");
+        return (VkvgContext)&_vkvg_status_no_memory;
+    }
+#endif
+
     if (!ctx->points || !ctx->pathes || !ctx->vertexCache || !ctx->indexCache) {
         if (ctx->points)
             free(ctx->points);
@@ -137,6 +161,10 @@ VkvgContext vkvg_create(VkvgSurface surf) {
             free(ctx->vertexCache);
         if (ctx->indexCache)
             free(ctx->indexCache);
+#ifdef VKVG_USE_SLUG
+        free(ctx->slugVertexCache);
+        free(ctx->slugIndexCache);
+#endif
         free(ctx);
         LOGE("CREATE context failed, no memory\n");
         return (VkvgContext)&_vkvg_status_no_memory;
@@ -731,6 +759,9 @@ void vkvg_fill_rectangle(VkvgContext ctx, float x, float y, float w, float h) {
     if (vkvg_status(ctx))
         return;
     LOG(VKVG_LOG_INFO_CMD, "\tCMD: fill_rectangle:\n");
+#ifdef VKVG_USE_SLUG
+    _flush_pending_slug_draws(ctx);
+#endif
     _vao_add_rectangle(ctx, x, y, w, h);
     //_record_draw_cmd(ctx);
 }
@@ -994,6 +1025,10 @@ void _clip_preserve(VkvgContext ctx) {
         vec4 bounds = {FLT_MAX, FLT_MAX, FLT_MIN, FLT_MIN};
         _poly_fill(ctx, &bounds);
         if (bounds.xMin <= bounds.xMax && bounds.yMin <= bounds.yMax) {
+#ifdef VKVG_USE_SLUG
+            _ensure_main_buffers_bound(ctx);
+            ctx->activePipeKind = VKVG_PIPE_MAIN_CUSTOM;
+#endif
             CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->pSurf->surfClass->pipelineClipEvenOdd);
             CmdSetStencilReference(ctx->cmd, VK_STENCIL_FRONT_AND_BACK, STENCIL_FILL_MASK | ctx->curClipRef);
             _draw_full_screen_quad(ctx, &bounds);
@@ -1013,6 +1048,10 @@ void _clip_preserve(VkvgContext ctx) {
 
 #if defined(DEBUG) && defined(VKVG_DBG_UTILS)
     vkh_cmd_label_start(ctx->cmd, "clip", DBG_LAB_COLOR_CLIP);
+#endif
+#ifdef VKVG_USE_SLUG
+    _ensure_main_buffers_bound(ctx);
+    ctx->activePipeKind = VKVG_PIPE_MAIN_CUSTOM;
 #endif
     CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->pSurf->surfClass->pipelineClipping);
     CmdSetStencilReference(ctx->cmd, VK_STENCIL_FRONT_AND_BACK, ctx->curClipRef);
@@ -1036,6 +1075,10 @@ void _fill_preserve(VkvgContext ctx) {
         return;
 
     LOG(VKVG_LOG_INFO, "FILL: ctx = %p; path cpt = %d;\n", ctx, ctx->subpathCount);
+
+#ifdef VKVG_USE_SLUG
+    _flush_pending_slug_draws(ctx);
+#endif
 
     if (ctx->curFillRule == VKVG_FILL_RULE_EVEN_ODD) {
         _emit_draw_cmd_undrawn_vertices(ctx);
@@ -1064,6 +1107,10 @@ void _stroke_preserve(VkvgContext ctx) {
         return;
 
     LOG(VKVG_LOG_INFO, "STROKE: ctx = %p; path ptr = %d;\n", ctx, ctx->pathPtr);
+
+#ifdef VKVG_USE_SLUG
+    _flush_pending_slug_draws(ctx);
+#endif
 
     stroke_context_t str = {0};
     str.hw               = ctx->lineWidth * 0.5f;
@@ -1236,7 +1283,13 @@ void vkvg_paint(VkvgContext ctx) {
         return;
     }
 
+#ifdef VKVG_USE_SLUG
+    _flush_pending_slug_draws(ctx);
+#endif
     _ensure_renderpass_is_started(ctx);
+#ifdef VKVG_USE_SLUG
+    _ensure_main_pipeline_bound(ctx);
+#endif
 
     _draw_full_screen_quad(ctx, NULL);
 }
@@ -1419,10 +1472,12 @@ VkvgPattern vkvg_get_source(VkvgContext ctx) {
 }
 
 void vkvg_set_font (VkvgContext ctx, VkvgFont font) {
-    if (ctx->currentFont == font)
+    if (vkvg_status(ctx) || ctx->currentFont == font)
         return;
     if (ctx->currentFont) {
+#ifndef VKVG_USE_SLUG
         _flush_cmd_buff(ctx);
+#endif
         vkvg_font_destroy(ctx->currentFont);
     }
     ctx->currentFont = font;
@@ -1449,6 +1504,36 @@ void vkvg_load_font_from_path(VkvgContext ctx, const char* path) {
     vkvg_set_font(ctx, font);
     vkvg_font_destroy(font);
 }
+void vkvg_load_font_from_memory(VkvgContext ctx, unsigned char* fontBuffer, long fontBufferByteSize,
+                                const char* name) {
+    (void)name;
+    if (vkvg_status(ctx) || !fontBuffer || fontBufferByteSize <= 0)
+        return;
+    VkvgFont font = vkvg_font_create_from_memory(ctx->dev, fontBuffer, (size_t)fontBufferByteSize, 0);
+    if (!font)
+        return;
+#ifdef VKVG_USE_SLUG
+    if (name && *name && font->face) {
+        font_cache_t* cache = ctx->dev->fontCache;
+        uint64_t      qHash = fnv1a_64_str(name);
+        if (ctx->dev->threadAware)
+            rwlock_wrlock(&cache->rwlock);
+        bool exists = false;
+        for (uint32_t i = 0; i < font->face->queryHashes.count; ++i) {
+            if (font->face->queryHashes.elements[i] == qHash) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists)
+            array_add_uint64_t(&font->face->queryHashes, qHash);
+        if (ctx->dev->threadAware)
+            rwlock_wrunlock(&cache->rwlock);
+    }
+#endif
+    vkvg_set_font(ctx, font);
+    vkvg_font_destroy(font);
+}
 void vkvg_set_font_size(VkvgContext ctx, float size) {
     if (vkvg_status(ctx))
         return;
@@ -1457,11 +1542,6 @@ void vkvg_set_font_size(VkvgContext ctx, float size) {
 
     }
     vkvg_font_set_size(ctx->currentFont, size);
-    //if (ctx->selectedCharSize == newSize)
-    //    return;
-    //ctx->selectedCharSize = newSize;
-    //ctx->currentFont      = NULL;
-    //ctx->currentFontSize  = NULL;
 }
 
 void vkvg_set_text_direction(vkvg_context* ctx, vkvg_direction_t direction) {
@@ -1471,12 +1551,12 @@ void vkvg_set_text_direction(vkvg_context* ctx, vkvg_direction_t direction) {
     ctx->textDirection = direction;
 }
 void vkvg_text_extents(VkvgContext ctx, const char* text, vkvg_text_extents_t* extents) {
-    if (vkvg_status(ctx) || vkvg_font_status(ctx->currentFont))
+    if (vkvg_status(ctx) || vkvg_font_status(ctx->currentFont) || !extents)
         return;
     _font_cache_text_extents(ctx, text, -1, extents);
 }
 void vkvg_font_extents(VkvgContext ctx, vkvg_font_extents_t* extents) {
-    if (vkvg_status(ctx) || vkvg_font_status(ctx->currentFont))
+    if (vkvg_status(ctx) || vkvg_font_status(ctx->currentFont) || !extents)
         return;
     _font_cache_font_extents(ctx, extents);
 }
@@ -1485,8 +1565,21 @@ void vkvg_show_text(VkvgContext ctx, const char* text) {
         return;
     RECORD(ctx, VKVG_CMD_SHOW_TEXT, text);
     LOG(VKVG_LOG_INFO_CMD, "CMD: show_text:\n");
+#ifndef VKVG_USE_SLUG
     _ensure_renderpass_is_started(ctx);
+#endif
     _font_cache_show_text(ctx, text);
+}
+void vkvg_show_glyphs(VkvgContext ctx, const vkvg_glyph_pos_t* glyphs, uint32_t count) {
+    if (vkvg_status(ctx) || vkvg_font_status(ctx->currentFont) || !glyphs || count == 0)
+        return;
+    LOG(VKVG_LOG_INFO_CMD, "CMD: show_glyphs (%u):\n", count);
+#ifdef VKVG_USE_SLUG
+    _slug_show_glyphs(ctx, glyphs, count);
+#else
+    (void)glyphs;
+    (void)count;
+#endif
 }
 
 void vkvg_save(VkvgContext ctx) {
@@ -1606,6 +1699,10 @@ void vkvg_restore(VkvgContext ctx) {
                 _flush_cmd_buff(ctx);
             if (!ctx->cmdStarted)
                 _start_cmd_for_render_pass2(ctx, false);
+#ifdef VKVG_USE_SLUG
+            _ensure_main_buffers_bound(ctx);
+            ctx->activePipeKind = VKVG_PIPE_MAIN_CUSTOM;
+#endif
             CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->pSurf->surfClass->pipelineClipRestore);
             CmdSetStencilReference(ctx->cmd, VK_STENCIL_FRONT_AND_BACK, ctx->curClipRef);
             _draw_full_screen_quad(ctx, NULL);
@@ -1637,6 +1734,9 @@ void vkvg_restore(VkvgContext ctx) {
                 vkvg_font_destroy(ctx->currentFont);
             ctx->currentFont = sav->currentFont;
         }
+    } else if (ctx->currentFont) {
+        vkvg_font_destroy(ctx->currentFont);
+        ctx->currentFont = NULL;
     }
 
     ctx->ctxSaveCount--;

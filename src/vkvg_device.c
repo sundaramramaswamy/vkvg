@@ -64,6 +64,18 @@ void _device_init(VkvgDevice dev, const vkvg_device_create_info_t* info) {
     if (dev->status != VKVG_STATUS_SUCCESS)
         return;
 
+#ifdef VKVG_USE_SLUG
+    {
+        VkFormatProperties slugFmtProps = {0};
+        vkGetPhysicalDeviceFormatProperties(dev->phy, VK_FORMAT_R16G16B16A16_SINT, &slugFmtProps);
+        if (!(slugFmtProps.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT)) {
+            LOGE("CREATE Device failed, VK_FORMAT_R16G16B16A16_SINT uniform texel buffer feature not supported.\n");
+            dev->status = VKVG_STATUS_INVALID_FORMAT;
+            return;
+        }
+    }
+#endif
+
     if (!_device_init_function_pointers(dev)) {
         dev->status = VKVG_STATUS_NULL_POINTER;
         return;
@@ -76,7 +88,8 @@ void _device_init(VkvgDevice dev, const vkvg_device_create_info_t* info) {
 
     VkPhysicalDeviceProperties phyProps = vkh_phyinfo_get_properties(phyInfos);
     dev->minUniformBufferOffsetAlignment = phyProps.limits.minUniformBufferOffsetAlignment;
-    dev->framebufferColorSampleCounts = phyProps.limits.framebufferColorSampleCounts;
+    dev->maxTexelBufferElements          = phyProps.limits.maxTexelBufferElements;
+    dev->framebufferColorSampleCounts    = phyProps.limits.framebufferColorSampleCounts;
 
     // mtx_init (&dev->gQMutex, mtx_plain);
 
@@ -268,6 +281,13 @@ VkvgDevice vkvg_device_create(vkvg_device_create_info_t* info) {
 #else
         VkhApp app = vkh_app_create(1, 1, "vkvg", enabledLayersCount, enabledLayers, enabledExtsCount, enabledExts);
 #endif
+        if (!app || vkh_app_status(app) != VK_SUCCESS) {
+            LOGE("CREATE Device failed, vkCreateInstance error: %d\n", app ? (int)vkh_app_status(app) : -1);
+            dev->status = VKVG_STATUS_DEVICE_ERROR;
+            if (app)
+                free(app);
+            return dev;
+        }
 
 #if defined(DEBUG) && defined(VKVG_DBG_UTILS)
         vkh_app_enable_debug_messenger(app, VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT,
@@ -283,8 +303,15 @@ VkvgDevice vkvg_device_create(vkvg_device_create_info_t* info) {
 
         VkhPhyInfo pi = 0;
         if (!_device_try_get_phyinfo(phys, phyCount, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, &pi))
-            if (!_device_try_get_phyinfo(phys, phyCount, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, &pi))
+            if (!_device_try_get_phyinfo(phys, phyCount, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, &pi)) {
+#ifdef VKVG_USE_SLUG
+                if (!_device_try_get_phyinfo(phys, phyCount, VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU, &pi))
+                    if (!_device_try_get_phyinfo(phys, phyCount, VK_PHYSICAL_DEVICE_TYPE_CPU, &pi))
+                        pi = phys[0];
+#else
                 pi = phys[0];
+#endif
+            }
 
         uint32_t                qCount        = 0;
         float                   qPriorities[] = {0.0};

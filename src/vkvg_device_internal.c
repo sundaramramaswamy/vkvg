@@ -41,6 +41,12 @@ PFN_vkResetCommandBuffer ResetCommandBuffer;
 bool _device_try_get_phyinfo(VkhPhyInfo* phys, uint32_t phyCount, VkPhysicalDeviceType gpuType, VkhPhyInfo* phy) {
     for (uint32_t i = 0; i < phyCount; i++) {
         if (vkh_phyinfo_get_properties(phys[i]).deviceType == gpuType) {
+#ifdef VKVG_USE_SLUG
+            VkFormatProperties fmtProps = {0};
+            vkGetPhysicalDeviceFormatProperties(vkh_phyinfo_get_phy(phys[i]), VK_FORMAT_R16G16B16A16_SINT, &fmtProps);
+            if (!(fmtProps.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT))
+                continue;
+#endif
             *phy = phys[i];
             return true;
         }
@@ -78,7 +84,11 @@ void _device_createDescriptorSetLayout(VkvgDevice dev) {
 
     bindingFlagsInfo.bindingCount = 1;
     dsLayoutCreateInfo.bindingCount = 1;
+#ifdef VKVG_USE_SLUG
+    dsLayoutBinding[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+#else
     dsLayoutBinding[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+#endif
     VK_CHECK_RESULT(vkCreateDescriptorSetLayout(dev->vkDev, &dsLayoutCreateInfo, NULL, &dev->dslFont));
 
     dsLayoutBinding[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;

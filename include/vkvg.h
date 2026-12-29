@@ -347,6 +347,15 @@ vkvg_public VkvgFont        vkvg_font_create (VkvgDevice dev, const char* queryS
  */
 vkvg_public VkvgFont        vkvg_font_create_from_file (VkvgDevice dev, const char* fontFilePath, int faceIndex);
 /**
+ * @brief Create a new @ref VkvgFont from an in-memory font buffer (copied internally).
+ * @param dev VkvgDevice holding the font cache.
+ * @param data Pointer to raw SFNT/TTF/OTF/TTC font bytes.
+ * @param size Size of the font data in bytes.
+ * @param faceIndex Face index within the font (0 for single-face fonts).
+ * @return A new VkvgFont or NULL on failure.
+ */
+vkvg_public VkvgFont        vkvg_font_create_from_memory (VkvgDevice dev, const void* data, size_t size, int faceIndex);
+/**
  * @brief Get underlying font face object pointer, if freetype is enable, the FT_Face will be returned.
  * @param font a valid VkvgFont.
  * @return the underlying native face object.
@@ -1826,6 +1835,15 @@ vkvg_public void vkvg_set_font (VkvgContext ctx, VkvgFont font);
  */
 vkvg_public VkvgFont vkvg_get_font (VkvgContext ctx);
 /**
+ * @brief Positioned glyph entry for direct glyph run rendering.
+ */
+typedef struct {
+    uint32_t glyph_id; /*!< Glyph index in the active font face. */
+    float    x;        /*!< Baseline origin X in user-space coordinates. */
+    float    y;        /*!< Baseline origin Y in user-space coordinates. */
+} vkvg_glyph_pos_t;
+
+/**
  * @brief Show a string of text.
  *
  * Show the provided null-terminated utf8 string of text a the current position using the
@@ -1835,6 +1853,13 @@ vkvg_public VkvgFont vkvg_get_font (VkvgContext ctx);
  * @param utf8 A null-terminated utf8 encoded string of text.
  */
 vkvg_public void vkvg_show_text(VkvgContext ctx, const char* utf8);
+/**
+ * @brief Render positioned glyph IDs directly using the context's active font and color.
+ * @param ctx A valid vkvg @ref context.
+ * @param glyphs Array of positioned glyphs in user-space baseline coordinates.
+ * @param count Number of glyphs in @p glyphs.
+ */
+vkvg_public void vkvg_show_glyphs(VkvgContext ctx, const vkvg_glyph_pos_t* glyphs, uint32_t count);
 /**
  * @brief Gets the extents for a string of text.
  *

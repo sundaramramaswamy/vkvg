@@ -55,6 +55,7 @@ typedef struct _vkvg_device_t {
     VkPhysicalDeviceMemoryProperties phyMemProps; /**< Vulkan Physical device memory properties */
 
     VkDeviceSize       minUniformBufferOffsetAlignment; /**< stored for dynamic uniform buffer offsets */
+    uint32_t           maxTexelBufferElements;          /**< physical device uniform texel buffer element limit */
     VkSampleCountFlags framebufferColorSampleCounts;
     VkImageTiling      supportedTiling;     /**< Supported image tiling for surface, 0xFF=no support */
     VkFormat           stencilFormat;       /**< Supported vulkan image format for stencil */

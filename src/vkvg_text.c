@@ -118,7 +118,23 @@ static inline uint32_t decode_unicode_codepoint(const uint8_t* text) {
 static inline int get_utf8_char_length(uint8_t first_byte) {
     return utf8_len_table[first_byte];
 }
-#ifdef VKVG_USE_HARFBUZZ
+#ifdef VKVG_USE_SLUG
+hb_buffer_t* _get_hb_buffer(VkvgText textRun, const char* text, int length) {
+    FontFace     face = textRun->face;
+    hb_buffer_t* buf  = hb_buffer_create();
+    if (text && length != 0) {
+        hb_buffer_add_utf8(buf, text, length, 0, length);
+        hb_buffer_guess_segment_properties(buf);
+        if (textRun->direction == VKVG_VERTICAL)
+            hb_buffer_set_direction(buf, HB_DIRECTION_TTB);
+        hb_shape(face->hb_font, buf, NULL, 0);
+        if (hb_buffer_get_content_type(buf) != HB_BUFFER_CONTENT_TYPE_GLYPHS) {
+            LOGW("HarfBuzz shaping failed: Buffer was not converted to glyphs.\n");
+        }
+    }
+    return buf;
+}
+#elif defined(VKVG_USE_HARFBUZZ)
 // Get harfBuzz buffer for provided text.
 hb_buffer_t* _get_hb_buffer(VkvgText textRun, const char* text, int length) {
     FontSize font = textRun->font;
@@ -139,6 +155,8 @@ hb_buffer_t* _get_hb_buffer(VkvgText textRun, const char* text, int length) {
 #endif
 // compute text extends for provided string.
 void _font_cache_text_extents(VkvgContext ctx, const char* text, int length, vkvg_text_extents_t* extents) {
+    if (!extents)
+        return;
     if (text == NULL) {
         memset(extents, 0, sizeof(vkvg_text_extents_t));
         return;
@@ -156,6 +174,8 @@ void _font_cache_text_extents(VkvgContext ctx, const char* text, int length, vkv
 }
 // text is expected as utf8 encoded
 void _font_cache_show_text(VkvgContext ctx, const char* text) {
+    if (!text)
+        return;
     vkvg_text_run_t tr = {0};
     text_run_init(&tr, ctx, text, -1);
 
@@ -166,6 +186,254 @@ void _font_cache_show_text(VkvgContext ctx, const char* text) {
     text_run_term(&tr);
     //_show_texture(ctx); return;
 }
+#ifdef VKVG_USE_SLUG
+void text_run_init(VkvgText textRun, VkvgContext ctx, const char* text, int length) {
+    VkvgFont font      = ctx->currentFont;
+    FontFace face      = font->face;
+    textRun->face      = face;
+    textRun->fontSize  = font->pointSize * ((float)ctx->pSurf->vdpi / 72.0f);
+    textRun->direction = ctx->textDirection;
+    textRun->hbBuf     = _get_hb_buffer(textRun, text, length);
+    textRun->glyphs    = hb_buffer_get_glyph_positions(textRun->hbBuf, &textRun->glyph_count);
+
+    float              scale = face->upem ? (textRun->fontSize / (float)face->upem) : 0.0f;
+    hb_glyph_info_t*   infos = hb_buffer_get_glyph_infos(textRun->hbBuf, NULL);
+    float              penX = 0.0f, penY = 0.0f;
+    float              minX = FLT_MAX, minY = FLT_MAX, maxX = -FLT_MAX, maxY = -FLT_MAX;
+    bool               hasInk = false;
+
+    for (uint32_t i = 0; i < textRun->glyph_count; ++i) {
+        hb_glyph_extents_t gext = {0};
+        if (hb_font_get_glyph_extents(face->hb_font, infos[i].codepoint, &gext) && gext.width != 0 &&
+            gext.height != 0) {
+            float gx0 = penX + (float)(textRun->glyphs[i].x_offset + gext.x_bearing) * scale;
+            float gy0 = penY - (float)(textRun->glyphs[i].y_offset + gext.y_bearing) * scale;
+            float gx1 = gx0 + (float)gext.width * scale;
+            float gy1 = gy0 - (float)gext.height * scale;
+            if (gx0 < minX)
+                minX = gx0;
+            if (gx1 > maxX)
+                maxX = gx1;
+            if (gy0 < minY)
+                minY = gy0;
+            if (gy1 > maxY)
+                maxY = gy1;
+            hasInk = true;
+        }
+        penX += (float)textRun->glyphs[i].x_advance * scale;
+        penY -= (float)textRun->glyphs[i].y_advance * scale;
+    }
+
+    textRun->extents.x_advance = penX;
+    textRun->extents.y_advance = penY;
+    if (hasInk) {
+        textRun->extents.x_bearing = minX;
+        textRun->extents.y_bearing = minY;
+        textRun->extents.width     = maxX - minX;
+        textRun->extents.height    = maxY - minY;
+    } else {
+        textRun->extents.x_bearing = 0.0f;
+        textRun->extents.y_bearing = 0.0f;
+        textRun->extents.width     = penX;
+        textRun->extents.height    = 0.0f;
+    }
+}
+void text_run_term(VkvgText textRun) { hb_buffer_destroy(textRun->hbBuf); }
+
+void text_run_render(VkvgText tr, VkvgContext ctx) {
+    LOG(VKVG_LOG_FONT, "render text (slug)\n");
+    if (!tr || !tr->face || tr->face->upem == 0 || tr->glyph_count == 0)
+        return;
+
+    unsigned int     glyph_count = 0;
+    hb_glyph_info_t* glyph_info  = hb_buffer_get_glyph_infos(tr->hbBuf, &glyph_count);
+    if (!glyph_info || glyph_count == 0)
+        return;
+
+    vec2 pen = {0, 0};
+    if (!_current_path_is_empty(ctx))
+        pen = _get_current_position(ctx);
+
+    float scale = tr->fontSize / (float)tr->face->upem;
+
+    vkvg_glyph_pos_t  stackPos[64];
+    vkvg_glyph_pos_t* posArr = stackPos;
+    if (glyph_count > 64) {
+        posArr = (vkvg_glyph_pos_t*)malloc((size_t)glyph_count * sizeof(vkvg_glyph_pos_t));
+        if (!posArr) {
+            ctx->status = VKVG_STATUS_NO_MEMORY;
+            return;
+        }
+    }
+
+    for (uint32_t i = 0; i < glyph_count; ++i) {
+        posArr[i].glyph_id = glyph_info[i].codepoint;
+        posArr[i].x        = pen.x + (float)tr->glyphs[i].x_offset * scale;
+        posArr[i].y        = pen.y - (float)tr->glyphs[i].y_offset * scale;
+        pen.x += (float)tr->glyphs[i].x_advance * scale;
+        pen.y -= (float)tr->glyphs[i].y_advance * scale;
+    }
+
+    _finish_path(ctx);
+    _add_point(ctx, pen.x, pen.y);
+
+    _slug_emit_glyph_run(ctx, tr->face, tr->fontSize, posArr, glyph_count);
+
+    if (posArr != stackPos)
+        free(posArr);
+}
+
+void text_run_render_on_path(VkvgText tr, VkvgContext ctx, float offsetX, float offsetY) {
+    LOG(VKVG_LOG_FONT, "render text on path (slug)\n");
+    _finish_path(ctx);
+    if (!ctx->pathPtr || !tr || !tr->face || tr->face->upem == 0 || tr->glyph_count == 0)
+        return;
+
+    unsigned int     glyph_count = 0;
+    hb_glyph_info_t* glyph_info  = hb_buffer_get_glyph_infos(tr->hbBuf, &glyph_count);
+    if (!glyph_info || glyph_count == 0)
+        return;
+
+    uint32_t  stackGids[64];
+    uint32_t* gids = stackGids;
+    if (glyph_count > 64) {
+        gids = (uint32_t*)malloc((size_t)glyph_count * sizeof(uint32_t));
+        if (!gids) {
+            ctx->status = VKVG_STATUS_NO_MEMORY;
+            return;
+        }
+    }
+    for (uint32_t i = 0; i < glyph_count; ++i)
+        gids[i] = glyph_info[i].codepoint;
+
+    bool cachedOk = _slug_ensure_glyphs_cached(ctx->dev, tr->face, gids, glyph_count);
+    if (gids != stackGids)
+        free(gids);
+    if (!cachedOk)
+        return;
+
+    if (ctx->indCount > ctx->curIndStart)
+        _emit_draw_cmd_undrawn_vertices(ctx);
+
+    _ensure_slug_vertex_cache_size(ctx, glyph_count * 4u);
+    _ensure_slug_index_cache_size(ctx, glyph_count * 6u);
+    if (ctx->status)
+        return;
+
+    FontFace face     = tr->face;
+    float    scale    = tr->fontSize / (float)face->upem;
+    float    emPerPos = (float)face->upem / tr->fontSize;
+
+    uint32_t ptrPath        = 0;
+    uint32_t firstPtIdx     = 0;
+    uint32_t pathPointCount = ctx->pathes[ptrPath] & PATH_ELT_MASK;
+    uint32_t ptrPt          = 0;
+    vec2     vSeg           = {0};
+    float    segLen         = 0.0f;
+    float    accLen         = 0.0f;
+    float    txtAdvance     = offsetX;
+
+    vec2 p0     = ctx->points[ptrPt];
+    vec2 curPt  = p0;
+    vec2 nextPt = {0};
+    vec2 pen    = p0;
+
+    if (ctx->dev->threadAware)
+        rwlock_rdlock(&ctx->dev->fontCache->rwlock);
+
+    for (uint32_t i = 0; i < glyph_count; ++i) {
+        const slug_glyph_t* g         = _slug_lookup_glyph(face, glyph_info[i].codepoint);
+        float               glyphAdv  = (float)tr->glyphs[i].x_advance * scale;
+        float               halfGlyphW = glyphAdv * 0.5f;
+
+        if (txtAdvance + halfGlyphW >= accLen + segLen) {
+            while (ptrPath < ctx->pathPtr) {
+                if (ptrPt < pathPointCount - 1) {
+                    nextPt = ctx->points[ptrPt + 1];
+                    vSeg   = vec2_sub(nextPt, curPt);
+                    segLen = vec2_length(vSeg);
+                    if (txtAdvance + halfGlyphW < accLen + segLen)
+                        break;
+                    accLen += segLen;
+                    ptrPt++;
+                    curPt = nextPt;
+                } else {
+                    firstPtIdx += pathPointCount;
+                    if (_path_has_curves(ctx, ptrPath)) {
+                        ptrPath++;
+                        uint32_t totPts = 0;
+                        while (totPts < pathPointCount)
+                            totPts += (ctx->pathes[ptrPath++] & PATH_ELT_MASK);
+                    } else {
+                        ptrPath++;
+                    }
+                    if (ptrPath >= ctx->pathPtr)
+                        break;
+                    pathPointCount = ctx->pathes[ptrPath] & PATH_ELT_MASK;
+                    ptrPt          = firstPtIdx;
+                    if (ptrPt < ctx->pointCount)
+                        curPt = ctx->points[ptrPt];
+                }
+            }
+        }
+
+        float curOffset    = txtAdvance - accLen + halfGlyphW;
+        vec2  vP           = vec2_sub(curPt, p0);
+        vec2  vGlyphCenter = segLen > FLT_EPSILON ? vec2_add(vP, vec2_mult_s(vSeg, curOffset / segLen)) : vP;
+        pen                = vec2_add(p0, vGlyphCenter);
+
+        if (g && g->valid && !g->is_empty) {
+            float alpha = atan2f(vSeg.y, vSeg.x);
+            float ca    = cosf(alpha);
+            float sa    = sinf(alpha);
+
+            vec2 origin = {
+                pen.x - halfGlyphW + (float)tr->glyphs[i].x_offset * scale,
+                pen.y - (float)tr->glyphs[i].y_offset * scale + offsetY,
+            };
+
+            float min_x = (float)g->extents.x_bearing;
+            float max_x = (float)(g->extents.x_bearing + g->extents.width);
+            float max_y = (float)g->extents.y_bearing;
+            float min_y = (float)(g->extents.y_bearing + g->extents.height);
+
+            VKVG_IBO_INDEX_TYPE firstIdx = (VKVG_IBO_INDEX_TYPE)(ctx->slugVertCount - ctx->slugCurVertOffset);
+            for (int ci = 0; ci < 4; ++ci) {
+                int   cx = (ci >> 1) & 1;
+                int   cy = ci & 1;
+                float ex = cx ? max_x : min_x;
+                float ey = cy ? max_y : min_y;
+
+                float lx = (origin.x - pen.x) + scale * ex;
+                float ly = (origin.y - pen.y) - scale * ey;
+                float nx = cx ? 1.f : -1.f;
+                float ny = cy ? -1.f : 1.f;
+
+                SlugVertex sv = {
+                    .pos       = {pen.x + lx * ca - ly * sa, pen.y + lx * sa + ly * ca},
+                    .texcoord  = {ex, ey},
+                    .normal    = {nx * ca - ny * sa, nx * sa + ny * ca},
+                    .jac       = {{emPerPos * ca}, {emPerPos * sa}, {emPerPos * sa}, {-emPerPos * ca}},
+                    .color     = ctx->curColor,
+                    .glyph_loc = g->texel_offset,
+                };
+                ctx->slugVertexCache[ctx->slugVertCount++] = sv;
+            }
+            _add_slug_tri_indices_for_rect(ctx, firstIdx);
+        }
+
+        txtAdvance += glyphAdv;
+    }
+
+    if (ctx->dev->threadAware)
+        rwlock_rdunlock(&ctx->dev->fontCache->rwlock);
+
+    _finish_path(ctx);
+    _add_point(ctx, pen.x, pen.y);
+}
+
+#else /* !VKVG_USE_SLUG */
+
 vkvg_font_extents_t _get_text_font_extents(VkvgText tr) {
     vkvg_font_extents_t extents = {0};
 #ifdef VKVG_USE_FREETYPE
@@ -538,6 +806,7 @@ void text_run_render_on_path(VkvgText tr, VkvgContext ctx, float offsetX, float 
         _set_mat_inv_and_dirty_state(ctx);
     }
 }
+#endif /* !VKVG_USE_SLUG */
 
 VkvgText vkvg_text_create(VkvgContext ctx, const char* text) {
     if (vkvg_status(ctx) || vkvg_font_status(ctx->currentFont))
@@ -598,6 +867,7 @@ void vkvg_text_render_on_path(VkvgContext ctx, VkvgText textRun, float offsetX, 
         _clear_path(ctx);
 }
 void vkvg_text_get_extents(VkvgText textRun, vkvg_text_extents_t* extents) {
-    *extents = textRun->extents;
+    if (textRun && extents)
+        *extents = textRun->extents;
 }
 

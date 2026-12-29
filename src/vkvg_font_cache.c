@@ -14,6 +14,901 @@
 #include <wchar.h>
 #include <time.h>
 
+#ifdef VKVG_USE_SLUG
+
+static inline uint64_t _fnv1a_64_bytes(const void* data, size_t size) {
+    uint64_t       hash = 0xcbf29ce484222325ULL;
+    const uint8_t* p    = (const uint8_t*)data;
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= p[i];
+        hash *= 0x00000100000001B3ULL;
+    }
+    return hash;
+}
+
+static bool _slug_create_atlas_resources(VkvgDevice dev, uint32_t capacityTexels, vkh_buffer_t* outBuf,
+                                         VkBufferView* outView, VkDescriptorSet* outDs) {
+    font_cache_t* cache = dev->fontCache;
+    vkh_buffer_init(dev->vkhDev,
+                    VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                    VKH_MEMORY_USAGE_GPU_ONLY, (VkDeviceSize)capacityTexels * 8u, outBuf, false);
+
+    VkBufferViewCreateInfo viewInfo = {
+        .sType  = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+        .buffer = outBuf->buffer,
+        .format = VK_FORMAT_R16G16B16A16_SINT,
+        .offset = 0,
+        .range  = VK_WHOLE_SIZE,
+    };
+    VK_CHECK_RESULT(vkCreateBufferView(dev->vkDev, &viewInfo, NULL, outView));
+
+    VkDescriptorSetAllocateInfo allocInfo = {
+        .sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool     = cache->descriptorPool,
+        .descriptorSetCount = 1,
+        .pSetLayouts        = &dev->dslFont,
+    };
+    VkResult res = vkAllocateDescriptorSets(dev->vkDev, &allocInfo, outDs);
+    if (res != VK_SUCCESS) {
+        vkDestroyBufferView(dev->vkDev, *outView, NULL);
+        vkh_buffer_reset(outBuf);
+        *outView = VK_NULL_HANDLE;
+        *outDs   = VK_NULL_HANDLE;
+        return false;
+    }
+
+    VkWriteDescriptorSet write = {
+        .sType            = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet           = *outDs,
+        .dstBinding       = 0,
+        .descriptorCount  = 1,
+        .descriptorType   = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+        .pTexelBufferView = outView,
+    };
+    vkUpdateDescriptorSets(dev->vkDev, 1, &write, 0, NULL);
+
+#if defined(DEBUG) && defined(VKVG_DBG_UTILS)
+    vkh_device_set_object_name(dev->vkhDev, VK_OBJECT_TYPE_BUFFER, (uint64_t)outBuf->buffer, "Slug Atlas Buffer");
+    vkh_device_set_object_name(dev->vkhDev, VK_OBJECT_TYPE_BUFFER_VIEW, (uint64_t)(*outView), "Slug Atlas View");
+    vkh_device_set_object_name(dev->vkhDev, VK_OBJECT_TYPE_DESCRIPTOR_SET, (uint64_t)(*outDs), "Slug Font DescSet");
+#endif
+    return true;
+}
+
+static bool _slug_flush_uploads_locked(VkvgDevice dev) {
+    font_cache_t* cache = dev->fontCache;
+    if (cache->pendingCopiesCount == 0)
+        return true;
+
+    VK_CHECK_RESULT(vkWaitForFences(dev->vkDev, 1, &cache->uploadFence, VK_TRUE, VKVG_FENCE_TIMEOUT));
+    ResetFences(dev->vkDev, 1, &cache->uploadFence);
+    ResetCommandBuffer(cache->cmd, 0);
+
+    vkh_buffer_flush(&cache->buff);
+
+    vkh_cmd_begin(cache->cmd, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+    vkCmdCopyBuffer(cache->cmd, cache->buff.buffer, cache->slugBuffer.buffer, cache->pendingCopiesCount,
+                    cache->pendingCopies);
+
+    VkBufferMemoryBarrier barrier = {
+        .sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        .srcAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask       = VK_ACCESS_SHADER_READ_BIT,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer              = cache->slugBuffer.buffer,
+        .offset              = 0,
+        .size                = VK_WHOLE_SIZE,
+    };
+    vkCmdPipelineBarrier(cache->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL,
+                         1, &barrier, 0, NULL);
+
+    VK_CHECK_RESULT(vkEndCommandBuffer(cache->cmd));
+    _device_submit_cmd(dev, &cache->cmd, cache->uploadFence);
+    VK_CHECK_RESULT(vkWaitForFences(dev->vkDev, 1, &cache->uploadFence, VK_TRUE, VKVG_FENCE_TIMEOUT));
+
+    cache->stagingUsed        = 0;
+    cache->pendingCopiesCount = 0;
+    return true;
+}
+
+static bool _slug_atlas_grow_locked(VkvgDevice dev, uint32_t additionalTexels) {
+    font_cache_t* cache = dev->fontCache;
+    if (!_slug_flush_uploads_locked(dev))
+        return false;
+
+    uint32_t required = cache->slugUsedTexels + additionalTexels;
+    if (required < cache->slugUsedTexels)
+        return false;
+
+    uint32_t maxElems = dev->maxTexelBufferElements ? dev->maxTexelBufferElements : UINT32_MAX;
+    if (required > maxElems) {
+        LOGE("Slug atlas exceeded maxTexelBufferElements (%u > %u)\n", required, maxElems);
+        return false;
+    }
+
+    uint32_t newCap = cache->slugCapacityTexels ? cache->slugCapacityTexels : VKVG_SLUG_ATLAS_INIT_TEXELS;
+    while (newCap < required) {
+        if (newCap > maxElems / 2u) {
+            newCap = maxElems;
+            break;
+        }
+        newCap *= 2u;
+    }
+    if (newCap < required)
+        return false;
+
+    vkh_buffer_t    newBuf  = {0};
+    VkBufferView    newView = VK_NULL_HANDLE;
+    VkDescriptorSet newDs   = VK_NULL_HANDLE;
+    if (!_slug_create_atlas_resources(dev, newCap, &newBuf, &newView, &newDs))
+        return false;
+
+    if (cache->slugUsedTexels > 0) {
+        VK_CHECK_RESULT(vkWaitForFences(dev->vkDev, 1, &cache->uploadFence, VK_TRUE, VKVG_FENCE_TIMEOUT));
+        ResetFences(dev->vkDev, 1, &cache->uploadFence);
+        ResetCommandBuffer(cache->cmd, 0);
+
+        vkh_cmd_begin(cache->cmd, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+        VkBufferCopy region = {0, 0, (VkDeviceSize)cache->slugUsedTexels * 8u};
+        vkCmdCopyBuffer(cache->cmd, cache->slugBuffer.buffer, newBuf.buffer, 1, &region);
+
+        VkBufferMemoryBarrier barrier = {
+            .sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            .srcAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask       = VK_ACCESS_SHADER_READ_BIT,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer              = newBuf.buffer,
+            .offset              = 0,
+            .size                = VK_WHOLE_SIZE,
+        };
+        vkCmdPipelineBarrier(cache->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
+                             NULL, 1, &barrier, 0, NULL);
+        VK_CHECK_RESULT(vkEndCommandBuffer(cache->cmd));
+
+        _device_submit_cmd(dev, &cache->cmd, cache->uploadFence);
+        VK_CHECK_RESULT(vkWaitForFences(dev->vkDev, 1, &cache->uploadFence, VK_TRUE, VKVG_FENCE_TIMEOUT));
+    }
+
+    if (cache->retiredAtlasCount == cache->retiredAtlasCap) {
+        uint32_t              nextCap = cache->retiredAtlasCap ? cache->retiredAtlasCap * 2u : 8u;
+        slug_retired_atlas_t* tmp =
+            (slug_retired_atlas_t*)realloc(cache->retiredAtlases, (size_t)nextCap * sizeof(slug_retired_atlas_t));
+        if (!tmp) {
+            vkDestroyBufferView(dev->vkDev, newView, NULL);
+            vkh_buffer_reset(&newBuf);
+            return false;
+        }
+        cache->retiredAtlases  = tmp;
+        cache->retiredAtlasCap = nextCap;
+    }
+
+    cache->retiredAtlases[cache->retiredAtlasCount++] = (slug_retired_atlas_t){
+        .buffer = cache->slugBuffer,
+        .view   = cache->slugBufferView,
+        .ds     = cache->dsFont,
+    };
+
+    cache->slugBuffer         = newBuf;
+    cache->slugBufferView     = newView;
+    cache->dsFont             = newDs;
+    cache->slugCapacityTexels = newCap;
+
+    LOG(VKVG_LOG_FONT, "Grew Slug atlas to %u texels (%u KB)\n", newCap, (newCap * 8u) / 1024u);
+    return true;
+}
+
+static bool _slug_stage_blob_locked(VkvgDevice dev, hb_blob_t* blob, uint32_t* outTexelOffset) {
+    font_cache_t* cache   = dev->fontCache;
+    unsigned int  blobLen = hb_blob_get_length(blob);
+    if (blobLen == 0 || (blobLen % 8u) != 0)
+        return false;
+
+    uint32_t texelCount = (uint32_t)(blobLen / 8u);
+    if (cache->slugUsedTexels + texelCount > cache->slugCapacityTexels) {
+        if (!_slug_atlas_grow_locked(dev, texelCount))
+            return false;
+    }
+
+    if (blobLen > cache->stagingSize) {
+        if (!_slug_flush_uploads_locked(dev))
+            return false;
+        uint32_t newStagSize = ((blobLen + 65535u) / 65536u) * 65536u;
+        vkh_buffer_resize(&cache->buff, newStagSize, true);
+        cache->stagingSize = newStagSize;
+    } else if (cache->stagingUsed + blobLen > cache->stagingSize) {
+        if (!_slug_flush_uploads_locked(dev))
+            return false;
+    }
+
+    const char* srcData = hb_blob_get_data(blob, NULL);
+    if (!srcData)
+        return false;
+
+    uint8_t* dstPtr = (uint8_t*)vkh_buffer_get_mapped_pointer(&cache->buff) + cache->stagingUsed;
+    memcpy(dstPtr, srcData, blobLen);
+
+    uint32_t     dstTexelOffset = cache->slugUsedTexels;
+    VkDeviceSize srcOff         = (VkDeviceSize)cache->stagingUsed;
+    VkDeviceSize dstOff         = (VkDeviceSize)dstTexelOffset * 8u;
+
+    if (cache->pendingCopiesCount > 0) {
+        VkBufferCopy* last = &cache->pendingCopies[cache->pendingCopiesCount - 1];
+        if (last->srcOffset + last->size == srcOff && last->dstOffset + last->size == dstOff) {
+            last->size += (VkDeviceSize)blobLen;
+            cache->stagingUsed += blobLen;
+            cache->slugUsedTexels += texelCount;
+            *outTexelOffset = dstTexelOffset;
+            return true;
+        }
+    }
+
+    if (cache->pendingCopiesCount == cache->pendingCopiesCap) {
+        uint32_t      nextCap = cache->pendingCopiesCap ? cache->pendingCopiesCap * 2u : 64u;
+        VkBufferCopy* tmp =
+            (VkBufferCopy*)realloc(cache->pendingCopies, (size_t)nextCap * sizeof(VkBufferCopy));
+        if (!tmp)
+            return false;
+        cache->pendingCopies    = tmp;
+        cache->pendingCopiesCap = nextCap;
+    }
+
+    cache->pendingCopies[cache->pendingCopiesCount++] = (VkBufferCopy){
+        .srcOffset = srcOff,
+        .dstOffset = dstOff,
+        .size      = (VkDeviceSize)blobLen,
+    };
+
+    cache->stagingUsed += blobLen;
+    cache->slugUsedTexels += texelCount;
+    *outTexelOffset = dstTexelOffset;
+    return true;
+}
+
+static inline slug_glyph_t* _slug_get_or_alloc_slot_locked(FontFace face, uint32_t gid) {
+    if (!face || face->glyphCount == 0)
+        return NULL;
+    if (gid >= face->glyphCount)
+        gid = 0;
+
+    uint32_t pageIdx = gid >> SLUG_GLYPH_PAGE_SHIFT;
+    if (pageIdx >= face->slugPageCount)
+        return NULL;
+    if (!face->slugPages[pageIdx]) {
+        face->slugPages[pageIdx] = (slug_glyph_t*)calloc(SLUG_GLYPH_PAGE_SIZE, sizeof(slug_glyph_t));
+        if (!face->slugPages[pageIdx])
+            return NULL;
+    }
+    return &face->slugPages[pageIdx][gid & SLUG_GLYPH_PAGE_MASK];
+}
+
+const slug_glyph_t* _slug_lookup_glyph(FontFace face, uint32_t gid) {
+    if (!face || face->glyphCount == 0 || !face->slugPages)
+        return NULL;
+    if (gid >= face->glyphCount)
+        gid = 0;
+    uint32_t pageIdx = gid >> SLUG_GLYPH_PAGE_SHIFT;
+    if (pageIdx >= face->slugPageCount || !face->slugPages[pageIdx])
+        return NULL;
+    return &face->slugPages[pageIdx][gid & SLUG_GLYPH_PAGE_MASK];
+}
+
+static bool _slug_encode_glyph_locked(VkvgDevice dev, FontFace face, uint32_t gid) {
+    font_cache_t* cache = dev->fontCache;
+    slug_glyph_t* slot  = _slug_get_or_alloc_slot_locked(face, gid);
+    if (!slot)
+        return false;
+    if (slot->valid || slot->failed)
+        return slot->valid;
+
+    hb_gpu_draw_clear(cache->slugEncoder);
+    if (!hb_gpu_draw_glyph_or_fail(cache->slugEncoder, face->hb_font, gid)) {
+        slot->texel_offset = 0;
+        slot->extents      = (hb_glyph_extents_t){0};
+        slot->is_empty     = true;
+        slot->valid        = true;
+        return true;
+    }
+
+    hb_glyph_extents_t ext  = {0};
+    hb_blob_t*         blob = hb_gpu_draw_encode(cache->slugEncoder, &ext);
+    if (!blob) {
+        slot->failed = true;
+        return false;
+    }
+
+    slot->extents      = ext;
+    unsigned int len   = hb_blob_get_length(blob);
+    if (len == 0) {
+        slot->texel_offset = 0;
+        slot->is_empty     = true;
+        slot->valid        = true;
+        hb_gpu_draw_recycle_blob(cache->slugEncoder, blob);
+        return true;
+    }
+
+    uint32_t texelOffset = 0;
+    bool     ok          = _slug_stage_blob_locked(dev, blob, &texelOffset);
+    hb_gpu_draw_recycle_blob(cache->slugEncoder, blob);
+    if (!ok) {
+        slot->failed = true;
+        return false;
+    }
+
+    slot->texel_offset = texelOffset;
+    slot->is_empty     = false;
+    slot->valid        = true;
+    return true;
+}
+
+bool _slug_ensure_glyphs_cached(VkvgDevice dev, FontFace face, const uint32_t* gids, uint32_t count) {
+    if (!dev || !face || !gids || count == 0)
+        return true;
+
+    font_cache_t* cache = dev->fontCache;
+    if (dev->threadAware)
+        rwlock_rdlock(&cache->rwlock);
+
+    bool needUpload = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const slug_glyph_t* g = _slug_lookup_glyph(face, gids[i]);
+        if (!g || (!g->valid && !g->failed)) {
+            needUpload = true;
+            break;
+        }
+    }
+
+    if (!needUpload) {
+        if (dev->threadAware)
+            rwlock_rdunlock(&cache->rwlock);
+        return true;
+    }
+
+    if (dev->threadAware)
+        rwlock_try_upgrade(&cache->rwlock);
+
+    for (uint32_t i = 0; i < count; ++i)
+        _slug_encode_glyph_locked(dev, face, gids[i]);
+
+    bool ok = _slug_flush_uploads_locked(dev);
+
+    if (dev->threadAware)
+        rwlock_wrunlock(&cache->rwlock);
+
+    return ok;
+}
+
+void _slug_emit_glyph_run(VkvgContext ctx, FontFace face, float fontSize, const vkvg_glyph_pos_t* glyphs,
+                          uint32_t count) {
+    if (vkvg_status(ctx) || !face || face->upem == 0 || !glyphs || count == 0 || fontSize <= 0.0f)
+        return;
+
+    // Flush any prior vector geometry before emitting Slug text quads to preserve painter's order.
+    if (ctx->indCount > ctx->curIndStart)
+        _emit_draw_cmd_undrawn_vertices(ctx);
+
+    VkvgDevice    dev   = ctx->dev;
+    font_cache_t* cache = dev->fontCache;
+
+    if (dev->threadAware)
+        rwlock_rdlock(&cache->rwlock);
+
+    bool needEncode = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const slug_glyph_t* g = _slug_lookup_glyph(face, glyphs[i].glyph_id);
+        if (!g || (!g->valid && !g->failed)) {
+            needEncode = true;
+            break;
+        }
+    }
+
+    if (needEncode) {
+        if (dev->threadAware)
+            rwlock_try_upgrade(&cache->rwlock);
+        for (uint32_t i = 0; i < count; ++i)
+            _slug_encode_glyph_locked(dev, face, glyphs[i].glyph_id);
+        _slug_flush_uploads_locked(dev);
+        if (dev->threadAware)
+            rwlock_downgrade(&cache->rwlock);
+    }
+
+    _ensure_slug_vertex_cache_size(ctx, count * 4u);
+    _ensure_slug_index_cache_size(ctx, count * 6u);
+    if (ctx->status) {
+        if (dev->threadAware)
+            rwlock_rdunlock(&cache->rwlock);
+        return;
+    }
+
+    float scale    = fontSize / (float)face->upem;
+    float emPerPos = (float)face->upem / fontSize;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        const slug_glyph_t* g = _slug_lookup_glyph(face, glyphs[i].glyph_id);
+        if (!g || !g->valid || g->is_empty)
+            continue;
+
+        if (ctx->slugVertCount - ctx->slugCurVertOffset + 4u > VKVG_IBO_MAX)
+            _emit_draw_cmd_undrawn_vertices(ctx);
+
+        float min_x = (float)g->extents.x_bearing;
+        float max_x = (float)(g->extents.x_bearing + g->extents.width);
+        float max_y = (float)g->extents.y_bearing;
+        float min_y = (float)(g->extents.y_bearing + g->extents.height);
+
+        float px = glyphs[i].x;
+        float py = glyphs[i].y;
+
+        VKVG_IBO_INDEX_TYPE firstIdx = (VKVG_IBO_INDEX_TYPE)(ctx->slugVertCount - ctx->slugCurVertOffset);
+
+        for (int ci = 0; ci < 4; ++ci) {
+            int   cx = (ci >> 1) & 1;
+            int   cy = ci & 1;
+            float ex = cx ? max_x : min_x;
+            float ey = cy ? max_y : min_y;
+
+            SlugVertex sv = {
+                .pos       = {px + scale * ex, py - scale * ey},
+                .texcoord  = {ex, ey},
+                .normal    = {cx ? 1.f : -1.f, cy ? -1.f : 1.f},
+                .jac       = {{emPerPos}, {0.f}, {0.f}, {-emPerPos}},
+                .color     = ctx->curColor,
+                .glyph_loc = g->texel_offset,
+            };
+            ctx->slugVertexCache[ctx->slugVertCount++] = sv;
+        }
+        _add_slug_tri_indices_for_rect(ctx, firstIdx);
+    }
+
+    if (dev->threadAware)
+        rwlock_rdunlock(&cache->rwlock);
+}
+
+void _slug_show_glyphs(VkvgContext ctx, const vkvg_glyph_pos_t* glyphs, uint32_t count) {
+    if (vkvg_status(ctx) || vkvg_font_status(ctx->currentFont) || !glyphs || count == 0)
+        return;
+
+    VkvgFont font = ctx->currentFont;
+    float fontSize = font->pointSize * ((float)ctx->pSurf->vdpi / 72.0f);
+    _slug_emit_glyph_run(ctx, font->face, fontSize, glyphs, count);
+}
+
+void _fonts_cache_create(VkvgDevice dev, const char* fontDirs, uint32_t maxCachePages) {
+    (void)fontDirs;
+    (void)maxCachePages;
+    LOG(VKVG_LOG_FONT, "Slug font cache create\n");
+
+    font_cache_t* cache = (font_cache_t*)calloc(1, sizeof(font_cache_t));
+    if (!cache) {
+        dev->status = VKVG_STATUS_NO_MEMORY;
+        return;
+    }
+    dev->fontCache = cache;
+
+    if (dev->threadAware)
+        rwlock_init(&cache->rwlock);
+
+    cache->slugEncoder = hb_gpu_draw_create_or_fail();
+    if (!cache->slugEncoder) {
+        LOGE("hb_gpu_draw_create_or_fail failed\n");
+        dev->status = VKVG_STATUS_NO_MEMORY;
+        return;
+    }
+
+    cache->uploadFence = vkh_fence_create_signaled(dev->vkhDev);
+    cache->cmd         = vkh_cmd_buff_create(dev->vkhDev, dev->cmdPool, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+
+    const VkDescriptorPoolSize descriptorPoolSize = {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 64};
+    VkDescriptorPoolCreateInfo poolCreateInfo     = {
+        .sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets       = 64,
+        .flags         = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+        .poolSizeCount = 1,
+        .pPoolSizes    = &descriptorPoolSize,
+    };
+    VK_CHECK_RESULT(vkCreateDescriptorPool(dev->vkDev, &poolCreateInfo, NULL, &cache->descriptorPool));
+
+    uint32_t initCap = VKVG_SLUG_ATLAS_INIT_TEXELS;
+    if (dev->maxTexelBufferElements > 0 && initCap > dev->maxTexelBufferElements)
+        initCap = dev->maxTexelBufferElements;
+    cache->slugCapacityTexels = initCap;
+    cache->slugUsedTexels     = 0;
+
+    if (!_slug_create_atlas_resources(dev, initCap, &cache->slugBuffer, &cache->slugBufferView, &cache->dsFont)) {
+        dev->status = VKVG_STATUS_DEVICE_ERROR;
+        return;
+    }
+
+    cache->stagingSize = VKVG_SLUG_STAGING_INIT_BYTES;
+    vkh_buffer_init(dev->vkhDev, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VKH_MEMORY_USAGE_CPU_TO_GPU, cache->stagingSize,
+                    &cache->buff, true);
+
+    cache->fontBuffers = array_create_FontBuffer(4);
+
+#if defined(DEBUG) && defined(VKVG_DBG_UTILS)
+    vkh_device_set_object_name(dev->vkhDev, VK_OBJECT_TYPE_DESCRIPTOR_POOL, (uint64_t)cache->descriptorPool,
+                               "Slug Font Descriptor Pool");
+    vkh_device_set_object_name(dev->vkhDev, VK_OBJECT_TYPE_BUFFER, (uint64_t)cache->buff.buffer,
+                               "Slug Staging Buffer");
+    vkh_device_set_object_name(dev->vkhDev, VK_OBJECT_TYPE_FENCE, (uint64_t)cache->uploadFence, "Slug Upload Fence");
+#endif
+}
+
+static void _font_buffer_destroy(font_cache_t* cache, FontBuffer fontBuffer) {
+    LOG(VKVG_LOG_FONT, "FontBuffer destroy\n");
+    if (fontBuffer->hb_blob)
+        hb_blob_destroy(fontBuffer->hb_blob);
+    free(fontBuffer->buffer);
+    array_destroy_FontFace(&fontBuffer->faces);
+    array_del_FontBuffer(&cache->fontBuffers, fontBuffer);
+    free(fontBuffer);
+}
+
+static void _font_face_destroy(FontFace face) {
+    LOG(VKVG_LOG_FONT, "FontFace destroy: %s\n", get_face_family_name(face));
+    if (face->slugPages) {
+        for (uint32_t i = 0; i < face->slugPageCount; ++i)
+            free(face->slugPages[i]);
+        free(face->slugPages);
+    }
+    array_destroy_uint64_t(&face->queryHashes);
+    array_del_FontFace(&face->fontBuffer->faces, face);
+
+    if (face->hb_font)
+        hb_font_destroy(face->hb_font);
+    if (face->hb_face)
+        hb_face_destroy(face->hb_face);
+
+    if (face->fontBuffer->faces.count == 0)
+        _font_buffer_destroy(face->dev->fontCache, face->fontBuffer);
+
+    free(face);
+}
+
+void _font_cache_destroy(VkvgDevice dev) {
+    LOG(VKVG_LOG_FONT, "Slug font cache destroy\n");
+    font_cache_t* cache = dev->fontCache;
+    if (!cache)
+        return;
+
+    while (cache->fontBuffers.count > 0) {
+        FontBuffer fb = cache->fontBuffers.elements[0];
+        if (fb->faces.count == 0)
+            _font_buffer_destroy(cache, fb);
+        else
+            _font_face_destroy(fb->faces.elements[0]);
+    }
+    array_destroy_FontBuffer(&cache->fontBuffers);
+
+    if (cache->slugEncoder)
+        hb_gpu_draw_destroy(cache->slugEncoder);
+
+    if (cache->slugBufferView != VK_NULL_HANDLE)
+        vkDestroyBufferView(dev->vkDev, cache->slugBufferView, NULL);
+    vkh_buffer_reset(&cache->slugBuffer);
+
+    for (uint32_t i = 0; i < cache->retiredAtlasCount; ++i) {
+        if (cache->retiredAtlases[i].view != VK_NULL_HANDLE)
+            vkDestroyBufferView(dev->vkDev, cache->retiredAtlases[i].view, NULL);
+        vkh_buffer_reset(&cache->retiredAtlases[i].buffer);
+    }
+    free(cache->retiredAtlases);
+    free(cache->pendingCopies);
+
+    if (cache->descriptorPool != VK_NULL_HANDLE)
+        vkDestroyDescriptorPool(dev->vkDev, cache->descriptorPool, NULL);
+
+    vkh_buffer_reset(&cache->buff);
+    if (cache->uploadFence != VK_NULL_HANDLE)
+        vkDestroyFence(dev->vkDev, cache->uploadFence, NULL);
+
+    if (dev->threadAware)
+        rwlock_destroy(&cache->rwlock);
+
+    free(cache);
+    dev->fontCache = NULL;
+}
+
+static bool _slug_create_face_in_buffer(VkvgDevice dev, FontBuffer buffPtr, int faceIndex, FontFace* const face) {
+    for (uint32_t f = 0; f < buffPtr->faces.count; ++f) {
+        if (buffPtr->faces.elements[f]->faceIndex == faceIndex) {
+            *face = buffPtr->faces.elements[f];
+            return true;
+        }
+    }
+
+    unsigned int faceCount = hb_face_count(buffPtr->hb_blob);
+    if (faceIndex < 0 || (unsigned int)faceIndex >= faceCount) {
+        LOGE("Invalid font face index %d (face count: %u)\n", faceIndex, faceCount);
+        return false;
+    }
+
+    hb_face_t* hbFace = hb_face_create(buffPtr->hb_blob, (unsigned int)faceIndex);
+    if (!hbFace || hb_face_get_glyph_count(hbFace) == 0) {
+        if (hbFace)
+            hb_face_destroy(hbFace);
+        LOGE("Invalid or empty SFNT face at index %d\n", faceIndex);
+        return false;
+    }
+
+    uint32_t upem = hb_face_get_upem(hbFace);
+    if (upem == 0) {
+        hb_face_destroy(hbFace);
+        return false;
+    }
+
+    hb_font_t* hbFont = hb_font_create(hbFace);
+    if (!hbFont) {
+        hb_face_destroy(hbFace);
+        return false;
+    }
+
+    FontFace newFace = (FontFace)calloc(1, sizeof(vkvg_font_face_t));
+    if (!newFace) {
+        hb_font_destroy(hbFont);
+        hb_face_destroy(hbFace);
+        return false;
+    }
+
+    newFace->dev        = dev;
+    newFace->fontBuffer = buffPtr;
+    newFace->queryHashes = array_create_uint64_t(2);
+    newFace->faceIndex  = faceIndex;
+    newFace->hb_face    = hbFace;
+    newFace->hb_font    = hbFont;
+    newFace->upem       = upem;
+    newFace->glyphCount = hb_face_get_glyph_count(hbFace);
+    newFace->slugPageCount =
+        (newFace->glyphCount + SLUG_GLYPH_PAGE_SIZE - 1u) / SLUG_GLYPH_PAGE_SIZE;
+    newFace->slugPages = (slug_glyph_t**)calloc(newFace->slugPageCount, sizeof(slug_glyph_t*));
+    if (!newFace->slugPages) {
+        array_destroy_uint64_t(&newFace->queryHashes);
+        hb_font_destroy(hbFont);
+        hb_face_destroy(hbFace);
+        free(newFace);
+        return false;
+    }
+
+    unsigned int nameLen = FONT_NAME_MAX_SIZE;
+    hb_ot_name_get_utf8(hbFace, HB_OT_NAME_ID_FONT_FAMILY, HB_LANGUAGE_INVALID, &nameLen, newFace->familyName);
+    if (newFace->familyName[0] == '\0')
+        strncpy(newFace->familyName, "<unknown>", FONT_NAME_MAX_SIZE - 1);
+
+    array_add_FontFace(&buffPtr->faces, newFace);
+    *face = newFace;
+    return true;
+}
+
+static bool _try_get_font_buffer_from_hash(font_cache_t* cache, uint64_t hash, FontBuffer* const fontBuff) {
+    *fontBuff = NULL;
+    for (uint32_t i = 0; i < cache->fontBuffers.count; ++i) {
+        if (cache->fontBuffers.elements[i]->fontPathHash == hash) {
+            *fontBuff = cache->fontBuffers.elements[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+bool try_create_font_face_from_memory(VkvgDevice dev, const void* data, size_t size, int faceIndex,
+                                      FontFace* const face) {
+    if (!dev || !dev->fontCache || !data || size == 0 || faceIndex < 0 || !face)
+        return false;
+
+    *face               = NULL;
+    font_cache_t* cache = dev->fontCache;
+    uint64_t      hash  = _fnv1a_64_bytes(data, size);
+
+    if (dev->threadAware)
+        rwlock_wrlock(&cache->rwlock);
+
+    FontBuffer buffPtr = NULL;
+    for (uint32_t i = 0; i < cache->fontBuffers.count; ++i) {
+        FontBuffer fb = cache->fontBuffers.elements[i];
+        if (fb->fontPathHash == hash && fb->bufferSize == size && memcmp(fb->buffer, data, size) == 0) {
+            buffPtr = fb;
+            break;
+        }
+    }
+
+    bool createdBuffer = false;
+    if (!buffPtr) {
+        buffPtr = (FontBuffer)calloc(1, sizeof(vkvg_font_buffer_t));
+        if (!buffPtr) {
+            if (dev->threadAware)
+                rwlock_wrunlock(&cache->rwlock);
+            return false;
+        }
+        buffPtr->fontPathHash = hash;
+        buffPtr->bufferSize   = size;
+        buffPtr->buffer       = (unsigned char*)malloc(size);
+        if (!buffPtr->buffer) {
+            free(buffPtr);
+            if (dev->threadAware)
+                rwlock_wrunlock(&cache->rwlock);
+            return false;
+        }
+        memcpy(buffPtr->buffer, data, size);
+        buffPtr->hb_blob =
+            hb_blob_create((const char*)buffPtr->buffer, (unsigned int)size, HB_MEMORY_MODE_READONLY, NULL, NULL);
+        buffPtr->faces = array_create_FontFace(2);
+        array_add_FontBuffer(&cache->fontBuffers, buffPtr);
+        createdBuffer = true;
+    }
+
+    bool ok = _slug_create_face_in_buffer(dev, buffPtr, faceIndex, face);
+    if (!ok && createdBuffer)
+        _font_buffer_destroy(cache, buffPtr);
+
+    if (dev->threadAware)
+        rwlock_wrunlock(&cache->rwlock);
+    return ok;
+}
+
+bool try_create_font_face_from_path(VkvgDevice dev, const char* fontFile, int faceIndex, FontFace* const face) {
+    if (!dev || !dev->fontCache || !fontFile || faceIndex < 0 || !face)
+        return false;
+
+    *face                = NULL;
+    font_cache_t* cache  = dev->fontCache;
+    uint64_t      pathHash = fnv1a_64_str(fontFile);
+
+    if (dev->threadAware)
+        rwlock_wrlock(&cache->rwlock);
+
+    FontBuffer buffPtr       = NULL;
+    bool       createdBuffer = false;
+    if (!_try_get_font_buffer_from_hash(cache, pathHash, &buffPtr)) {
+        FILE* file = fopen(fontFile, "rb");
+        if (!file) {
+            LOGE("Error opening font file: %s\n", fontFile);
+            if (dev->threadAware)
+                rwlock_wrunlock(&cache->rwlock);
+            return false;
+        }
+        fseek(file, 0, SEEK_END);
+        long fileSize = ftell(file);
+        fseek(file, 0, SEEK_SET);
+        if (fileSize <= 0) {
+            fclose(file);
+            if (dev->threadAware)
+                rwlock_wrunlock(&cache->rwlock);
+            return false;
+        }
+
+        buffPtr = (FontBuffer)calloc(1, sizeof(vkvg_font_buffer_t));
+        if (!buffPtr) {
+            fclose(file);
+            if (dev->threadAware)
+                rwlock_wrunlock(&cache->rwlock);
+            return false;
+        }
+        buffPtr->fontPathHash = pathHash;
+        buffPtr->bufferSize   = (size_t)fileSize;
+        buffPtr->buffer       = (unsigned char*)malloc(buffPtr->bufferSize);
+        if (!buffPtr->buffer) {
+            fclose(file);
+            free(buffPtr);
+            if (dev->threadAware)
+                rwlock_wrunlock(&cache->rwlock);
+            return false;
+        }
+        size_t readBytes = fread(buffPtr->buffer, 1, buffPtr->bufferSize, file);
+        fclose(file);
+        if (readBytes != buffPtr->bufferSize) {
+            free(buffPtr->buffer);
+            free(buffPtr);
+            if (dev->threadAware)
+                rwlock_wrunlock(&cache->rwlock);
+            return false;
+        }
+        buffPtr->hb_blob = hb_blob_create((const char*)buffPtr->buffer, (unsigned int)buffPtr->bufferSize,
+                                          HB_MEMORY_MODE_READONLY, NULL, NULL);
+        buffPtr->faces = array_create_FontFace(2);
+        array_add_FontBuffer(&cache->fontBuffers, buffPtr);
+        createdBuffer = true;
+    }
+
+    bool ok = _slug_create_face_in_buffer(dev, buffPtr, faceIndex, face);
+    if (!ok && createdBuffer)
+        _font_buffer_destroy(cache, buffPtr);
+
+    if (dev->threadAware)
+        rwlock_wrunlock(&cache->rwlock);
+    return ok;
+}
+
+static bool _try_get_font_face_from_query_hash(font_cache_t* cache, uint64_t queryHash, FontFace* const face) {
+    *face = NULL;
+    FontBuffer* buffs = cache->fontBuffers.elements;
+    for (uint32_t i = 0; i < cache->fontBuffers.count; ++i) {
+        FontFace* faces = buffs[i]->faces.elements;
+        for (uint32_t j = 0; j < buffs[i]->faces.count; ++j) {
+            uint64_t* queries = faces[j]->queryHashes.elements;
+            for (uint32_t k = 0; k < faces[j]->queryHashes.count; ++k) {
+                if (queries[k] == queryHash) {
+                    *face = faces[j];
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool try_get_or_create_font_face_from_query(VkvgDevice dev, const char* queryString, FontFace* const face,
+                                            font_var_t** pCoords) {
+    (void)pCoords;
+    if (!dev || !dev->fontCache || !queryString || !face)
+        return false;
+
+    *face                = NULL;
+    font_cache_t* cache  = dev->fontCache;
+    uint64_t      qHash  = fnv1a_64_str(queryString);
+
+    if (dev->threadAware)
+        rwlock_rdlock(&cache->rwlock);
+
+    bool found = _try_get_font_face_from_query_hash(cache, qHash, face);
+    if (dev->threadAware)
+        rwlock_rdunlock(&cache->rwlock);
+
+    if (found)
+        return true;
+
+    // Without Fontconfig, treat queryString as a file path if it opens cleanly.
+    FILE* probe = fopen(queryString, "rb");
+    if (probe) {
+        fclose(probe);
+        if (try_create_font_face_from_path(dev, queryString, 0, face) && *face) {
+            if (dev->threadAware)
+                rwlock_wrlock(&cache->rwlock);
+            array_add_uint64_t(&(*face)->queryHashes, qHash);
+            if (dev->threadAware)
+                rwlock_wrunlock(&cache->rwlock);
+            return true;
+        }
+    }
+    return false;
+}
+
+void _font_cache_font_extents(VkvgContext ctx, vkvg_font_extents_t* extents) {
+    if (!ctx || !extents || vkvg_font_status(ctx->currentFont))
+        return;
+
+    VkvgFont font = ctx->currentFont;
+    FontFace face = font->face;
+    if (!face || face->upem == 0) {
+        memset(extents, 0, sizeof(*extents));
+        return;
+    }
+
+    float fontSize = font->pointSize * ((float)ctx->pSurf->vdpi / 72.0f);
+    float scale    = fontSize / (float)face->upem;
+
+    hb_font_extents_t hbExt = {0};
+    hb_font_get_h_extents(face->hb_font, &hbExt);
+
+    extents->ascent        = (float)hbExt.ascender * scale;
+    extents->descent       = -(float)hbExt.descender * scale;
+    extents->height        = (float)(hbExt.ascender - hbExt.descender + hbExt.line_gap) * scale;
+    extents->max_x_advance = 0.0f;
+    extents->max_y_advance = 0.0f;
+
+    hb_blob_t*     hhea     = hb_face_reference_table(face->hb_face, HB_TAG('h', 'h', 'e', 'a'));
+    unsigned int   hheaLen  = 0;
+    const uint8_t* hheaData = (const uint8_t*)hb_blob_get_data(hhea, &hheaLen);
+    if (hheaData && hheaLen >= 12) {
+        uint16_t advMax        = (uint16_t)(((uint16_t)hheaData[10] << 8) | hheaData[11]);
+        extents->max_x_advance = (float)advMax * scale;
+    }
+    hb_blob_destroy(hhea);
+}
+
+#else /* !VKVG_USE_SLUG */
+
 #ifdef VKVG_USE_FREETYPE
 #define CHECK_FACE_FLAG(flags, flag, buffer) \
 do { \
@@ -1102,3 +1997,4 @@ void _show_texture(vkvg_context* ctx) {
     _add_tri_indices_for_rect(ctx, firstIdx);
 }
 #endif
+#endif /* !VKVG_USE_SLUG */

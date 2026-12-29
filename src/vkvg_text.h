@@ -8,7 +8,12 @@
 
 // Precompute everything necessary to measure and draw one line of text, usefull to draw the same text multiple times.
 typedef struct _vkvg_text_run_t {
+#ifdef VKVG_USE_SLUG
+    FontFace                face;           /**< Face handle for Slug curve rendering. */
+    float                   fontSize;       /**< Font size in user-space units. */
+#else
     FontSize                font;           /* vkvg font structure pointer */
+#endif
     vkvg_direction_t        direction;      /* horizontal or vertical */
     vkvg_text_extents_t     extents;        /* store computed text extends */
     const char*             text;           /* utf8 char array of text*/
@@ -19,8 +24,10 @@ typedef struct _vkvg_text_run_t {
 #else
     vkvg_glyph_info_t*      glyphs;         /* computed glyph positions array */
 #endif
+#ifndef VKVG_USE_SLUG
     bool              hasScale;             //was created with a scale in context
     float             scale;
+#endif
 } vkvg_text_run_t;
 
 

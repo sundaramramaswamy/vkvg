@@ -57,6 +57,27 @@ typedef struct {
     vec3 uv;
 } Vertex;
 
+#ifdef VKVG_USE_SLUG
+/**
+ * @brief Dedicated Slug GPU curve-rendering vertex format.
+ */
+typedef struct {
+    vec2     pos;
+    vec2     texcoord;
+    vec2     normal;
+    vec4     jac;
+    vec4     color;
+    uint32_t glyph_loc;
+} SlugVertex;
+
+typedef enum {
+    VKVG_PIPE_NONE        = 0,
+    VKVG_PIPE_MAIN        = 1,
+    VKVG_PIPE_SLUG        = 2,
+    VKVG_PIPE_MAIN_CUSTOM = 3,
+} vkvg_pipe_kind_t;
+#endif
+
 typedef struct {
     vec4          source;
     vec2          size;
@@ -200,6 +221,24 @@ typedef struct _vkvg_context_t {
     uint32_t         sizePathes;
     uint8_t          sizeCtxSave;    // allocated size for saved ctx stack
 
+#ifdef VKVG_USE_SLUG
+    vkh_buffer_t         slugIndices;
+    vkh_buffer_t         slugVertices;
+    SlugVertex*          slugVertexCache;
+    VKVG_IBO_INDEX_TYPE* slugIndexCache;
+    uint32_t             slugIndCount;
+    uint32_t             slugCurIndStart;
+    VKVG_IBO_INDEX_TYPE  slugCurVertOffset;
+    uint32_t             slugVertCount;
+    uint32_t             sizeSlugIBO;
+    uint32_t             sizeSlugIndices;
+    uint32_t             sizeSlugVBO;
+    uint32_t             sizeSlugVertices;
+    vkvg_pipe_kind_t     activePipeKind;
+    bool                 mainBuffersBound;
+    VkDescriptorSet      boundFontDs;
+#endif
+
     uint8_t              ctxSaveCount;// saved ctx count
     uint8_t              curSavBit;    // current stencil bit used to save context, 6 bits used by stencil for save/restore
     vkvg_clip_state_t    curClipState;    // current clipping status relative to the previous saved one or clear state if
@@ -279,6 +318,17 @@ void _add_vertexf(VkvgContext ctx, float x, float y);
 void _set_vertex(VkvgContext ctx, uint32_t idx, Vertex v);
 void _add_triangle_indices(VkvgContext ctx, VKVG_IBO_INDEX_TYPE i0, VKVG_IBO_INDEX_TYPE i1, VKVG_IBO_INDEX_TYPE i2);
 void _add_tri_indices_for_rect(VkvgContext ctx, VKVG_IBO_INDEX_TYPE i);
+
+#ifdef VKVG_USE_SLUG
+void _ensure_slug_vertex_cache_size(VkvgContext ctx, uint32_t addedVerticesCount);
+void _ensure_slug_index_cache_size(VkvgContext ctx, uint32_t addedIndicesCount);
+void _check_slug_vao_size(VkvgContext ctx);
+void _add_slug_tri_indices_for_rect(VkvgContext ctx, VKVG_IBO_INDEX_TYPE i);
+void _ensure_main_buffers_bound(VkvgContext ctx);
+void _ensure_main_pipeline_bound(VkvgContext ctx);
+void _ensure_slug_pipeline_bound(VkvgContext ctx);
+void _flush_pending_slug_draws(VkvgContext ctx);
+#endif
 
 void _vao_add_rectangle(VkvgContext ctx, float x, float y, float width, float height);
 
