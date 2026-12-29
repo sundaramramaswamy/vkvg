@@ -129,9 +129,39 @@ ENDIF ()
 
 FIND_PACKAGE(Vulkan REQUIRED)
 FIND_PACKAGE(Threads REQUIRED)
-FIND_PACKAGE(Freetype QUIET)
-FIND_PACKAGE(Fontconfig QUIET)
-FIND_PACKAGE(HarfBuzz QUIET)
+IF (TARGET harfbuzz AND TARGET harfbuzz-gpu)
+    SET(HarfBuzz_FOUND TRUE)
+    SET(HarfBuzz_GPU_FOUND TRUE)
+    SET(HarfBuzz_LIBRARIES harfbuzz-gpu harfbuzz)
+    GET_TARGET_PROPERTY(_hb_src_dir harfbuzz SOURCE_DIR)
+    IF(_hb_src_dir AND EXISTS "${_hb_src_dir}/src/hb.h")
+        SET(HarfBuzz_INCLUDE_DIRS "${_hb_src_dir}/src")
+    ELSEIF(DEFINED harfbuzz_SOURCE_DIR)
+        SET(HarfBuzz_INCLUDE_DIRS "${harfbuzz_SOURCE_DIR}/src")
+    ENDIF()
+    SET(HB_GPU_SHADER_DIR "${HarfBuzz_INCLUDE_DIRS}")
+ELSE()
+    FIND_PACKAGE(HarfBuzz QUIET)
+    IF(HarfBuzz_FOUND)
+        FIND_LIBRARY(HarfBuzz_GPU_LIBRARY NAMES harfbuzz-gpu libharfbuzz-gpu)
+        FIND_PATH(HarfBuzz_GPU_INCLUDE_DIR NAMES hb-gpu.h harfbuzz/hb-gpu.h HINTS ${HarfBuzz_INCLUDE_DIRS})
+        FIND_PATH(HB_GPU_SHADER_DIR NAMES hb-gpu-vertex.glsl HINTS ${HarfBuzz_INCLUDE_DIRS} ${HarfBuzz_GPU_INCLUDE_DIR})
+        IF(HarfBuzz_GPU_LIBRARY AND HarfBuzz_GPU_INCLUDE_DIR AND HB_GPU_SHADER_DIR)
+            SET(HarfBuzz_GPU_FOUND TRUE)
+            LIST(APPEND HarfBuzz_LIBRARIES ${HarfBuzz_GPU_LIBRARY})
+            LIST(APPEND HarfBuzz_INCLUDE_DIRS ${HarfBuzz_GPU_INCLUDE_DIR})
+        ENDIF()
+    ENDIF()
+ENDIF()
+
+CMAKE_DEPENDENT_OPTION(VKVG_USE_HARFBUZZ "use Harbuzz for text layouting" ON "HarfBuzz_FOUND" OFF)
+CMAKE_DEPENDENT_OPTION(VKVG_USE_SLUG "use HarfBuzz hb-gpu (Slug) GPU curve text rendering" ON "HarfBuzz_GPU_FOUND;VKVG_USE_HARFBUZZ" OFF)
+
+IF (NOT VKVG_USE_SLUG)
+    FIND_PACKAGE(Freetype QUIET)
+    FIND_PACKAGE(Fontconfig QUIET)
+ENDIF()
+
 FIND_PACKAGE(glfw3 CONFIG QUIET)
 if (glfw3_FOUND)
     set(GLFW3_FOUND TRUE)
@@ -141,13 +171,12 @@ else()
 endif()
 FIND_PACKAGE(Doxygen QUIET)
 
-CMAKE_DEPENDENT_OPTION(VKVG_USE_FREETYPE	"use freetype to load and render font glyphs" ON "Freetype_FOUND" OFF)
-CMAKE_DEPENDENT_OPTION(VKVG_USE_FONTCONFIG	"use FontConfig to resolve font names" ON "Fontconfig_FOUND" OFF)
-CMAKE_DEPENDENT_OPTION(VKVG_USE_HARFBUZZ	"use Harbuzz for text layouting" ON "HarfBuzz_FOUND" OFF)
+CMAKE_DEPENDENT_OPTION(VKVG_USE_FREETYPE	"use freetype to load and render font glyphs" ON "Freetype_FOUND;NOT VKVG_USE_SLUG" OFF)
+CMAKE_DEPENDENT_OPTION(VKVG_USE_FONTCONFIG	"use FontConfig to resolve font names" ON "Fontconfig_FOUND;NOT VKVG_USE_SLUG" OFF)
 CMAKE_DEPENDENT_OPTION(VKVG_BUILD_TESTS		"build tests with glfw" ON "GLFW3_FOUND" OFF)
 CMAKE_DEPENDENT_OPTION(VKVG_BUILD_DOCS		"build documentation" OFF "DOXYGEN_FOUND" OFF)
 
-CMAKE_DEPENDENT_OPTION(VKVG_LCD_FONT_FILTER "enable freetype lcd font filtering" OFF "VKVG_USE_FONTCONFIG" OFF)
+CMAKE_DEPENDENT_OPTION(VKVG_LCD_FONT_FILTER "enable freetype lcd font filtering" OFF "VKVG_USE_FONTCONFIG;NOT VKVG_USE_SLUG" OFF)
 
 # todo if cmake vers >= 3.23: make dependent option on Vulkan_VERSION >= 1_2:
 OPTION(VKVG_ENABLE_VK_SCALAR_BLOCK_LAYOUT "Enable scalar block layout support." ON)
@@ -174,6 +203,10 @@ ENDIF ()
 IF (VKVG_USE_HARFBUZZ)
     ADD_DEFINITIONS (-DVKVG_USE_HARFBUZZ)
 ENDIF ()
+IF (VKVG_USE_SLUG)
+    ADD_DEFINITIONS (-DVKVG_USE_SLUG)
+    SET(GLSLDEFS ${GLSLDEFS} -DVKVG_USE_SLUG)
+ENDIF ()
 IF (VKVG_LCD_FONT_FILTER)
     ADD_DEFINITIONS (-DVKVG_LCD_FONT_FILTER)
 ENDIF ()
@@ -185,52 +218,108 @@ IF(ANDROID)
 ELSE()
   FILE(GLOB glslc-folders ${VULKAN_SDK}/bin)
 ENDIF()
-FIND_PROGRAM(GLSLC glslc HINTS ${glslc-folders})
-FIND_PROGRAM(XXD xxd)
+FIND_PROGRAM(GLSLC glslc HINTS ${glslc-folders} ${Vulkan_GLSLC_EXECUTABLE})
+FIND_PROGRAM(XXD xxd HINTS "$ENV{ProgramFiles}/Git/usr/bin" "C:/Program Files/Git/usr/bin")
+
+IF(VKVG_USE_SLUG AND NOT (GLSLC AND XXD))
+    MESSAGE(FATAL_ERROR "VKVG_USE_SLUG requires glslc and xxd to compile Slug SPIR-V shaders.")
+ENDIF()
+
+SET(GEN_SHADERS_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+SET(GEN_SHADERS_H "")
 
 IF(GLSLC AND XXD)
-    SET(SHADERS_H "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders.h")
+    SET(GEN_SHADERS_H "${GEN_SHADERS_DIR}/shaders.h")
     SET(SHADER_DIR "shaders")
     SET(SHADER_FILES ${SHADER_DIR}/*.frag ${SHADER_DIR}/*.vert ${SHADER_DIR}/*.geom  ${SHADER_DIR}/*.comp)
     FILE(GLOB_RECURSE SHADERS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} ${SHADER_FILES})
+    LIST(REMOVE_ITEM SHADERS "${SHADER_DIR}/vkvg_slug.vert" "${SHADER_DIR}/vkvg_slug.frag")
+    SET(SHADER_OUTPUTS "")
+    SET(SPV_NAMES "")
     FOREACH(SHADER ${SHADERS})
         SET(shader-input ${CMAKE_CURRENT_SOURCE_DIR}/${SHADER})
         SET(shader-output ${CMAKE_CURRENT_BINARY_DIR}/${SHADER}.spv)
+        GET_FILENAME_COMPONENT(_spv_name "${shader-output}" NAME)
         ADD_CUSTOM_COMMAND (
           OUTPUT ${shader-output}
           COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/${SHADER_DIR}"
-          COMMAND ${GLSLC} ${GLSLDEFS} ${shader-input} -o ${shader-output}# --target-env=vulkan1.2
+          COMMAND ${GLSLC} ${GLSLDEFS} ${shader-input} -o ${shader-output}
           COMMENT "Compiling ${shader-input}"
           DEPENDS ${SHADER}
           VERBATIM
         )
-        SET(SHADER_OUTPUTS ${SHADER_OUTPUTS} ${shader-output})
+        LIST(APPEND SHADER_OUTPUTS ${shader-output})
+        LIST(APPEND SPV_NAMES ${_spv_name})
     ENDFOREACH()
 
-	ADD_CUSTOM_TARGET(BuildShaders ALL DEPENDS ${SHADER_OUTPUTS})
+    IF(VKVG_USE_SLUG)
+        IF(NOT EXISTS "${HB_GPU_SHADER_DIR}/hb-gpu-vertex.glsl"
+           OR NOT EXISTS "${HB_GPU_SHADER_DIR}/hb-gpu-fragment.glsl"
+           OR NOT EXISTS "${HB_GPU_SHADER_DIR}/hb-gpu-draw-fragment.glsl")
+            MESSAGE(FATAL_ERROR "HarfBuzz hb-gpu GLSL shaders not found in '${HB_GPU_SHADER_DIR}'")
+        ENDIF()
 
-	if (${CMAKE_VERSION} VERSION_GREATER_EQUAL "3.17.0")
-		ADD_CUSTOM_TARGET(ClearShadersHeader
-			COMMAND ${CMAKE_COMMAND} -E rm -f ${SHADERS_H}
-		)
-	else()
-		ADD_CUSTOM_TARGET(ClearShadersHeader
-			COMMAND ${CMAKE_COMMAND} -E remove -f ${SHADERS_H}
-		)
-	endif()
-	ADD_CUSTOM_TARGET(BuildShadersHeader
-		DEPENDS ClearShadersHeader ${SHADER_OUTPUTS}
-	)
+        SET(_slug_vert_gen "${CMAKE_CURRENT_BINARY_DIR}/${SHADER_DIR}/vkvg_slug.vert")
+        SET(_slug_frag_gen "${CMAKE_CURRENT_BINARY_DIR}/${SHADER_DIR}/vkvg_slug.frag")
+        ADD_CUSTOM_COMMAND(
+            OUTPUT "${_slug_vert_gen}" "${_slug_frag_gen}"
+            COMMAND ${CMAKE_COMMAND}
+                "-DHB_GPU_SHADER_DIR=${HB_GPU_SHADER_DIR}"
+                "-DVKVG_SLUG_VERT_IN=${CMAKE_CURRENT_SOURCE_DIR}/${SHADER_DIR}/vkvg_slug.vert"
+                "-DVKVG_SLUG_FRAG_IN=${CMAKE_CURRENT_SOURCE_DIR}/${SHADER_DIR}/vkvg_slug.frag"
+                "-DVKVG_SLUG_VERT_OUT=${_slug_vert_gen}"
+                "-DVKVG_SLUG_FRAG_OUT=${_slug_frag_gen}"
+                "-DATLAS_SET=0"
+                "-DATLAS_BINDING=0"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenSlugShaders.cmake"
+            DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenSlugShaders.cmake"
+                "${CMAKE_CURRENT_SOURCE_DIR}/${SHADER_DIR}/vkvg_slug.vert"
+                "${CMAKE_CURRENT_SOURCE_DIR}/${SHADER_DIR}/vkvg_slug.frag"
+                "${HB_GPU_SHADER_DIR}/hb-gpu-vertex.glsl"
+                "${HB_GPU_SHADER_DIR}/hb-gpu-fragment.glsl"
+                "${HB_GPU_SHADER_DIR}/hb-gpu-draw-fragment.glsl"
+            COMMENT "Generating Vulkan Slug GLSL shaders"
+            VERBATIM
+        )
 
-	FOREACH(shad_spv ${SHADER_OUTPUTS})
-		GET_FILENAME_COMPONENT(SPV ${shad_spv} NAME)
-        ADD_CUSTOM_COMMAND (TARGET BuildShadersHeader PRE_BUILD
-			WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/${SHADER_DIR}
-			COMMAND ${XXD} -i ${SPV} >> ${SHADERS_H}
-		)
-	ENDFOREACH()
-	SET_SOURCE_FILES_PROPERTIES(${SHADERS_H} PROPERTIES GENERATED 1)
-	#add_definitions( -DDEBUG_VK_PERF=true )
+        SET(_slug_vert_spv "${_slug_vert_gen}.spv")
+        SET(_slug_frag_spv "${_slug_frag_gen}.spv")
+        ADD_CUSTOM_COMMAND(
+            OUTPUT "${_slug_vert_spv}"
+            COMMAND ${GLSLC} ${GLSLDEFS} "${_slug_vert_gen}" -o "${_slug_vert_spv}"
+            DEPENDS "${_slug_vert_gen}"
+            COMMENT "Compiling ${_slug_vert_gen}"
+            VERBATIM
+        )
+        ADD_CUSTOM_COMMAND(
+            OUTPUT "${_slug_frag_spv}"
+            COMMAND ${GLSLC} ${GLSLDEFS} "${_slug_frag_gen}" -o "${_slug_frag_spv}"
+            DEPENDS "${_slug_frag_gen}"
+            COMMENT "Compiling ${_slug_frag_gen}"
+            VERBATIM
+        )
+        LIST(APPEND SHADER_OUTPUTS "${_slug_vert_spv}" "${_slug_frag_spv}")
+        LIST(APPEND SPV_NAMES "vkvg_slug.vert.spv" "vkvg_slug.frag.spv")
+    ENDIF()
+
+    ADD_CUSTOM_TARGET(BuildShaders ALL DEPENDS ${SHADER_OUTPUTS})
+
+    STRING(REPLACE ";" "," _spv_names_csv "${SPV_NAMES}")
+    ADD_CUSTOM_COMMAND(
+        OUTPUT "${GEN_SHADERS_H}"
+        COMMAND ${CMAKE_COMMAND}
+            "-DXXD=${XXD}"
+            "-DSPV_DIR=${CMAKE_CURRENT_BINARY_DIR}/${SHADER_DIR}"
+            "-DSPV_FILES=${_spv_names_csv}"
+            "-DOUTPUT=${GEN_SHADERS_H}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenShadersHeader.cmake"
+        DEPENDS ${SHADER_OUTPUTS} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenShadersHeader.cmake"
+        COMMENT "Generating ${GEN_SHADERS_H}"
+        VERBATIM
+    )
+    ADD_CUSTOM_TARGET(BuildShadersHeader DEPENDS "${GEN_SHADERS_H}")
+    SET_SOURCE_FILES_PROPERTIES("${GEN_SHADERS_H}" PROPERTIES GENERATED 1)
 ENDIF()
 
 IF (VKVG_USE_GLUTESS)
@@ -240,6 +329,9 @@ ENDIF ()
 
 FILE(GLOB VKVG_SRC src/*.c src/deps/*.c)
 FILE(GLOB VKVG_HEADERS src/*.h)
+IF(GEN_SHADERS_H)
+    LIST(REMOVE_ITEM VKVG_HEADERS "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders.h")
+ENDIF()
 
 IF (VKVG_SVG)
     ADD_DEFINITIONS (-DVKVG_SVG)
@@ -263,12 +355,15 @@ INSTALL(FILES ${CMAKE_CURRENT_BINARY_DIR}/vkvg.pc DESTINATION ${CMAKE_INSTALL_DA
 GET_DIRECTORY_PROPERTY (vkvg_has_root_project PARENT_DIRECTORY)
 
 
-LIST(APPEND VKVG_SRC ${SHADERS} ${SHADERS_H})
+LIST(APPEND VKVG_SRC ${SHADERS})
+IF(NOT GEN_SHADERS_H)
+    LIST(APPEND VKVG_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders.h")
+ENDIF()
 
 SOURCE_GROUP(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${VKVG_SRC})
 
 
-ADD_LIBRARY("${PROJECT_NAME}" ${VKVG_SRC} ${VKVG_HEADERS})
+ADD_LIBRARY("${PROJECT_NAME}" ${VKVG_SRC} ${VKVG_HEADERS} ${GEN_SHADERS_H})
 
 SET_TARGET_PROPERTIES(${PROJECT_NAME} PROPERTIES
 	OUTPUT_NAME ${PROJECT_NAME}
@@ -288,6 +383,7 @@ SET_TARGET_PROPERTIES(${PROJECT_NAME} PROPERTIES
 
 TARGET_INCLUDE_DIRECTORIES("${PROJECT_NAME}"
 	PRIVATE
+		$<$<BOOL:${GEN_SHADERS_H}>:${GEN_SHADERS_DIR}>
 		${CMAKE_CURRENT_SOURCE_DIR}/src
 		${CMAKE_CURRENT_SOURCE_DIR}/vkh/src
 		$<$<BOOL:${VKVG_USE_FREETYPE}>:${FREETYPE_INCLUDE_DIRS}>
@@ -326,7 +422,7 @@ TARGET_LINK_LIBRARIES("${PROJECT_NAME}"
     PUBLIC
         ${Vulkan_LIBRARIES}
 )
-IF (SHADERS_H)
+IF (GEN_SHADERS_H)
     ADD_DEPENDENCIES("${PROJECT_NAME}" BuildShadersHeader)
 ENDIF()
 
