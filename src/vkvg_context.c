@@ -364,7 +364,10 @@ void vkvg_destroy(VkvgContext ctx) {
         mtx_unlock(&ctx->dev->mutex);
 #endif
 
-    vkvg_surface_destroy(ctx->pSurf);
+    if (ctx->pSurf) {
+        vkvg_surface_destroy(ctx->pSurf);
+        ctx->pSurf = NULL;
+    }
 
     if (!ctx->status && ctx->dev->cachedContextCount < VKVG_MAX_CACHED_CONTEXT_COUNT) {
         _device_store_context(ctx);

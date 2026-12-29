@@ -99,13 +99,14 @@ void _device_createDescriptorSetLayout(VkvgDevice dev) {
 }
 void _device_allocalte_dummy_descriptors (VkvgDevice dev) {
     const VkDescriptorPoolSize descriptorPoolSize[] = {
-                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
-                {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}
+                {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1},
+                {VK_DESCRIPTOR_TYPE_SAMPLER, 1},
+                {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1}
     };
     VkDescriptorPoolCreateInfo descriptorPoolCreateInfo = {.sType   = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                                                            .maxSets = 2,
                                                            .flags   = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-                                                           .poolSizeCount = 2,
+                                                           .poolSizeCount = 3,
                                                            .pPoolSizes    = descriptorPoolSize};
     VK_CHECK_RESULT(vkCreateDescriptorPool(dev->vkDev, &descriptorPoolCreateInfo, NULL, &dev->descriptorPool));
 
