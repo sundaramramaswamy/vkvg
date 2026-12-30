@@ -382,10 +382,8 @@ void _setupPipelines(surface_class* surf) {
     pipelineCreateInfo.pDynamicState       = &dynamicState;
     pipelineCreateInfo.layout              = dev->pipelineLayout;
 
-#ifndef __APPLE__
     VK_CHECK_RESULT(vkCreateGraphicsPipelines(dev->vkDev, dev->pipelineCache, 1, &pipelineCreateInfo, NULL,
                                               &surf->pipelinePolyFill));
-#endif
 
     inputAssemblyState.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     dsStateCreateInfo.back = dsStateCreateInfo.front = clipingOpState;
@@ -739,9 +737,7 @@ surface_class* _create_surface_class (VkvgDevice dev, VkFormat format, VkSampleC
     vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_RENDER_PASS, (uint64_t)surf->renderPass, "RP load img/stencil");
     vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_RENDER_PASS, (uint64_t)surf->renderPass_ClearStencil, "RP clear stencil");
     vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_RENDER_PASS, (uint64_t)surf->renderPass_ClearAll, "RP clear all");
-#ifndef __APPLE__
     vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipelinePolyFill, "PL Poly fill");
-#endif
     vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipelineClipping, "PL Clipping");
     vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipelineClipEvenOdd, "PL Clip EvenOdd");
     vkh_device_set_object_name(vkhd, VK_OBJECT_TYPE_PIPELINE, (uint64_t)surf->pipelineClearFillBit, "PL Clear FillBit");
@@ -774,9 +770,7 @@ void _destroy_surface_class (surface_class* surf) {
     VkvgDevice dev = surf->dev;
     array_del_SurfaceClass(&dev->surfaceClasses, surf);
 
-#ifndef __APPLE__
     vkDestroyPipeline(dev->vkDev, surf->pipelinePolyFill, NULL);
-#endif
     vkDestroyPipeline(dev->vkDev, surf->pipelineClipping, NULL);
     vkDestroyPipeline(dev->vkDev, surf->pipelineClipEvenOdd, NULL);
     vkDestroyPipeline(dev->vkDev, surf->pipelineClearFillBit, NULL);
