@@ -248,7 +248,9 @@ vkvg_status_t vkvg_get_required_device_extensions(VkPhysicalDevice phy, const ch
 // enabledFeature12 is guarantied to be the first in pNext chain
 const void* vkvg_get_device_requirements(VkPhysicalDeviceFeatures* pEnabledFeatures) {
 
+#ifdef VKVG_WIRED_DEBUG
     pEnabledFeatures->fillModeNonSolid  = VK_TRUE;
+#endif
     pEnabledFeatures->sampleRateShading = VK_TRUE;
 
     void* pNext = NULL;
