@@ -110,15 +110,14 @@ void _device_init(VkvgDevice dev, const vkvg_device_create_info_t* info) {
     dev->cmd     = vkh_cmd_buff_create(dev->vkhDev, dev->cmdPool, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
     dev->fence   = vkh_fence_create_signaled(dev->vkhDev);
 
+    if (dev->threadAware) {
+        mtx_init(&dev->mutex, mtx_plain);
+    }
+
     _device_create_pipeline_cache(dev, &phyProps);
     _device_createDescriptorSetLayout (dev);
     _fonts_cache_create (dev, info->fontsDirectories, info->fontCacheMaxPages);
     _device_allocalte_dummy_descriptors(dev);
-
-    if (dev->threadAware) {
-        mtx_init(&dev->mutex, mtx_plain);
-        dev->threadAware = true;
-    }
 
 #ifdef DEBUG
 #if defined(__linux__) && defined(__GLIBC__)
