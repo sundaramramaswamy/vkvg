@@ -63,6 +63,27 @@ VkvgFont vkvg_font_create_from_memory (VkvgDevice dev, const void* data, size_t 
     return NULL;
 #endif
 }
+VkvgFont vkvg_font_create_from_memory_with_key (VkvgDevice dev, const void* data, size_t size, int faceIndex,
+                                               uint64_t cacheKey, vkvg_destroy_func_t destroyFn, void* userData) {
+    if (vkvg_device_status(dev) || !data || size == 0 || faceIndex < 0) {
+        if (destroyFn)
+            destroyFn(userData);
+        return NULL;
+    }
+#ifdef VKVG_USE_SLUG
+    FontFace face = NULL;
+    if (!try_create_font_face_from_memory_with_key(dev, data, size, faceIndex, cacheKey, destroyFn, userData, &face) ||
+        !face)
+        return NULL;
+    return _create_font(dev, face, defaultFontSizePT, NULL);
+#else
+    (void)faceIndex;
+    (void)cacheKey;
+    if (destroyFn)
+        destroyFn(userData);
+    return NULL;
+#endif
+}
 VkvgFont vkvg_font_create (VkvgDevice dev, const char* query) {
     if (vkvg_device_status(dev) || !query)
         return NULL;

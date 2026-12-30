@@ -684,7 +684,7 @@ static bool _slug_create_face_in_buffer(VkvgDevice dev, FontBuffer buffPtr, int 
 static bool _try_get_font_buffer_from_hash(font_cache_t* cache, uint64_t hash, FontBuffer* const fontBuff) {
     *fontBuff = NULL;
     for (uint32_t i = 0; i < cache->fontBuffers.count; ++i) {
-        if (cache->fontBuffers.elements[i]->fontPathHash == hash) {
+        if (!cache->fontBuffers.elements[i]->hasExternalKey && cache->fontBuffers.elements[i]->fontPathHash == hash) {
             *fontBuff = cache->fontBuffers.elements[i];
             return true;
         }
@@ -692,14 +692,19 @@ static bool _try_get_font_buffer_from_hash(font_cache_t* cache, uint64_t hash, F
     return false;
 }
 
-bool try_create_font_face_from_memory(VkvgDevice dev, const void* data, size_t size, int faceIndex,
-                                      FontFace* const face) {
-    if (!dev || !dev->fontCache || !data || size == 0 || faceIndex < 0 || !face)
+bool try_create_font_face_from_memory_with_key(VkvgDevice dev, const void* data, size_t size, int faceIndex,
+                                               uint64_t cacheKey, vkvg_destroy_func_t destroyFn, void* userData,
+                                               FontFace* const face) {
+    if (!dev || !dev->fontCache || !data || size == 0 || faceIndex < 0 || !face) {
+        if (destroyFn)
+            destroyFn(userData);
         return false;
+    }
 
-    *face               = NULL;
-    font_cache_t* cache = dev->fontCache;
-    uint64_t      hash  = _fnv1a_64_bytes(data, size);
+    *face                   = NULL;
+    font_cache_t* cache     = dev->fontCache;
+    const bool    useExt    = (cacheKey != 0 && destroyFn != NULL);
+    uint64_t      hash      = useExt ? cacheKey : _fnv1a_64_bytes(data, size);
 
     if (dev->threadAware)
         rwlock_wrlock(&cache->rwlock);
@@ -707,7 +712,13 @@ bool try_create_font_face_from_memory(VkvgDevice dev, const void* data, size_t s
     FontBuffer buffPtr = NULL;
     for (uint32_t i = 0; i < cache->fontBuffers.count; ++i) {
         FontBuffer fb = cache->fontBuffers.elements[i];
-        if (fb->fontPathHash == hash && fb->bufferSize == size && memcmp(fb->buffer, data, size) == 0) {
+        if (useExt) {
+            if (fb->hasExternalKey && fb->fontPathHash == hash && fb->bufferSize == size) {
+                buffPtr = fb;
+                break;
+            }
+        } else if (!fb->hasExternalKey && fb->fontPathHash == hash && fb->bufferSize == size && fb->buffer &&
+                   memcmp(fb->buffer, data, size) == 0) {
             buffPtr = fb;
             break;
         }
@@ -715,27 +726,54 @@ bool try_create_font_face_from_memory(VkvgDevice dev, const void* data, size_t s
 
     bool createdBuffer = false;
     if (!buffPtr) {
+        if (size > (size_t)UINT32_MAX) {
+            if (dev->threadAware)
+                rwlock_wrunlock(&cache->rwlock);
+            if (destroyFn)
+                destroyFn(userData);
+            return false;
+        }
         buffPtr = (FontBuffer)calloc(1, sizeof(vkvg_font_buffer_t));
         if (!buffPtr) {
             if (dev->threadAware)
                 rwlock_wrunlock(&cache->rwlock);
+            if (destroyFn)
+                destroyFn(userData);
             return false;
         }
-        buffPtr->fontPathHash = hash;
-        buffPtr->bufferSize   = size;
-        buffPtr->buffer       = (unsigned char*)malloc(size);
-        if (!buffPtr->buffer) {
-            free(buffPtr);
-            if (dev->threadAware)
-                rwlock_wrunlock(&cache->rwlock);
-            return false;
+        buffPtr->fontPathHash   = hash;
+        buffPtr->bufferSize     = size;
+        buffPtr->hasExternalKey = useExt;
+        if (useExt) {
+            buffPtr->hb_blob = hb_blob_create_or_fail((const char*)data, (unsigned int)size,
+                                                      HB_MEMORY_MODE_READONLY, userData, destroyFn);
+            if (!buffPtr->hb_blob) {
+                free(buffPtr);
+                if (dev->threadAware)
+                    rwlock_wrunlock(&cache->rwlock);
+                return false;
+            }
+        } else {
+            buffPtr->buffer = (unsigned char*)malloc(size);
+            if (!buffPtr->buffer) {
+                free(buffPtr);
+                if (dev->threadAware)
+                    rwlock_wrunlock(&cache->rwlock);
+                if (destroyFn)
+                    destroyFn(userData);
+                return false;
+            }
+            memcpy(buffPtr->buffer, data, size);
+            if (destroyFn)
+                destroyFn(userData);
+            buffPtr->hb_blob =
+                hb_blob_create((const char*)buffPtr->buffer, (unsigned int)size, HB_MEMORY_MODE_READONLY, NULL, NULL);
         }
-        memcpy(buffPtr->buffer, data, size);
-        buffPtr->hb_blob =
-            hb_blob_create((const char*)buffPtr->buffer, (unsigned int)size, HB_MEMORY_MODE_READONLY, NULL, NULL);
         buffPtr->faces = array_create_FontFace(2);
         array_add_FontBuffer(&cache->fontBuffers, buffPtr);
         createdBuffer = true;
+    } else if (destroyFn) {
+        destroyFn(userData);
     }
 
     bool ok = _slug_create_face_in_buffer(dev, buffPtr, faceIndex, face);
@@ -745,6 +783,11 @@ bool try_create_font_face_from_memory(VkvgDevice dev, const void* data, size_t s
     if (dev->threadAware)
         rwlock_wrunlock(&cache->rwlock);
     return ok;
+}
+
+bool try_create_font_face_from_memory(VkvgDevice dev, const void* data, size_t size, int faceIndex,
+                                      FontFace* const face) {
+    return try_create_font_face_from_memory_with_key(dev, data, size, faceIndex, 0, NULL, NULL, face);
 }
 
 bool try_create_font_face_from_path(VkvgDevice dev, const char* fontFile, int faceIndex, FontFace* const face) {
@@ -761,54 +804,77 @@ bool try_create_font_face_from_path(VkvgDevice dev, const char* fontFile, int fa
     FontBuffer buffPtr       = NULL;
     bool       createdBuffer = false;
     if (!_try_get_font_buffer_from_hash(cache, pathHash, &buffPtr)) {
-        FILE* file = fopen(fontFile, "rb");
-        if (!file) {
-            LOGE("Error opening font file: %s\n", fontFile);
-            if (dev->threadAware)
-                rwlock_wrunlock(&cache->rwlock);
-            return false;
-        }
-        fseek(file, 0, SEEK_END);
-        long fileSize = ftell(file);
-        fseek(file, 0, SEEK_SET);
-        if (fileSize <= 0) {
-            fclose(file);
-            if (dev->threadAware)
-                rwlock_wrunlock(&cache->rwlock);
-            return false;
-        }
+#ifdef VKVG_USE_SLUG
+        hb_blob_t* mappedBlob = hb_blob_create_from_file_or_fail(fontFile);
+        if (mappedBlob && hb_blob_get_length(mappedBlob) > 0) {
+            buffPtr = (FontBuffer)calloc(1, sizeof(vkvg_font_buffer_t));
+            if (!buffPtr) {
+                hb_blob_destroy(mappedBlob);
+                if (dev->threadAware)
+                    rwlock_wrunlock(&cache->rwlock);
+                return false;
+            }
+            buffPtr->fontPathHash = pathHash;
+            buffPtr->bufferSize   = (size_t)hb_blob_get_length(mappedBlob);
+            buffPtr->hb_blob      = mappedBlob;
+            buffPtr->faces        = array_create_FontFace(2);
+            array_add_FontBuffer(&cache->fontBuffers, buffPtr);
+            createdBuffer = true;
+        } else {
+            if (mappedBlob)
+                hb_blob_destroy(mappedBlob);
+#endif
+            FILE* file = fopen(fontFile, "rb");
+            if (!file) {
+                LOGE("Error opening font file: %s\n", fontFile);
+                if (dev->threadAware)
+                    rwlock_wrunlock(&cache->rwlock);
+                return false;
+            }
+            fseek(file, 0, SEEK_END);
+            long fileSize = ftell(file);
+            fseek(file, 0, SEEK_SET);
+            if (fileSize <= 0) {
+                fclose(file);
+                if (dev->threadAware)
+                    rwlock_wrunlock(&cache->rwlock);
+                return false;
+            }
 
-        buffPtr = (FontBuffer)calloc(1, sizeof(vkvg_font_buffer_t));
-        if (!buffPtr) {
+            buffPtr = (FontBuffer)calloc(1, sizeof(vkvg_font_buffer_t));
+            if (!buffPtr) {
+                fclose(file);
+                if (dev->threadAware)
+                    rwlock_wrunlock(&cache->rwlock);
+                return false;
+            }
+            buffPtr->fontPathHash = pathHash;
+            buffPtr->bufferSize   = (size_t)fileSize;
+            buffPtr->buffer       = (unsigned char*)malloc(buffPtr->bufferSize);
+            if (!buffPtr->buffer) {
+                fclose(file);
+                free(buffPtr);
+                if (dev->threadAware)
+                    rwlock_wrunlock(&cache->rwlock);
+                return false;
+            }
+            size_t readBytes = fread(buffPtr->buffer, 1, buffPtr->bufferSize, file);
             fclose(file);
-            if (dev->threadAware)
-                rwlock_wrunlock(&cache->rwlock);
-            return false;
+            if (readBytes != buffPtr->bufferSize) {
+                free(buffPtr->buffer);
+                free(buffPtr);
+                if (dev->threadAware)
+                    rwlock_wrunlock(&cache->rwlock);
+                return false;
+            }
+            buffPtr->hb_blob = hb_blob_create((const char*)buffPtr->buffer, (unsigned int)buffPtr->bufferSize,
+                                              HB_MEMORY_MODE_READONLY, NULL, NULL);
+            buffPtr->faces = array_create_FontFace(2);
+            array_add_FontBuffer(&cache->fontBuffers, buffPtr);
+            createdBuffer = true;
+#ifdef VKVG_USE_SLUG
         }
-        buffPtr->fontPathHash = pathHash;
-        buffPtr->bufferSize   = (size_t)fileSize;
-        buffPtr->buffer       = (unsigned char*)malloc(buffPtr->bufferSize);
-        if (!buffPtr->buffer) {
-            fclose(file);
-            free(buffPtr);
-            if (dev->threadAware)
-                rwlock_wrunlock(&cache->rwlock);
-            return false;
-        }
-        size_t readBytes = fread(buffPtr->buffer, 1, buffPtr->bufferSize, file);
-        fclose(file);
-        if (readBytes != buffPtr->bufferSize) {
-            free(buffPtr->buffer);
-            free(buffPtr);
-            if (dev->threadAware)
-                rwlock_wrunlock(&cache->rwlock);
-            return false;
-        }
-        buffPtr->hb_blob = hb_blob_create((const char*)buffPtr->buffer, (unsigned int)buffPtr->bufferSize,
-                                          HB_MEMORY_MODE_READONLY, NULL, NULL);
-        buffPtr->faces = array_create_FontFace(2);
-        array_add_FontBuffer(&cache->fontBuffers, buffPtr);
-        createdBuffer = true;
+#endif
     }
 
     bool ok = _slug_create_face_in_buffer(dev, buffPtr, faceIndex, face);

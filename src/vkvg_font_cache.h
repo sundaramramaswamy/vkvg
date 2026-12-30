@@ -193,6 +193,7 @@ typedef struct _vkvg_font_buffer_t {
 #ifdef VKVG_USE_HARFBUZZ
     hb_blob_t*      hb_blob;
 #endif
+    bool            hasExternalKey;
     array_FontFace  faces;
 } vkvg_font_buffer_t;
 
@@ -304,6 +305,12 @@ void _font_cache_update_context_descset(VkvgContext ctx);
  */
 bool try_create_font_face_from_memory(VkvgDevice dev, const void* data, size_t size, int faceIndex,
                                       FontFace *const face);
+/**
+ * @brief Create or reuse a FontFace from caller-retained font bytes without copying when keyed.
+ */
+bool try_create_font_face_from_memory_with_key(VkvgDevice dev, const void* data, size_t size, int faceIndex,
+                                               uint64_t cacheKey, vkvg_destroy_func_t destroyFn, void* userData,
+                                               FontFace *const face);
 /**
  * @brief Render positioned glyph IDs into @p ctx using an explicit face and user-space font size.
  */

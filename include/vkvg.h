@@ -347,6 +347,11 @@ vkvg_public VkvgFont        vkvg_font_create (VkvgDevice dev, const char* queryS
  */
 vkvg_public VkvgFont        vkvg_font_create_from_file (VkvgDevice dev, const char* fontFilePath, int faceIndex);
 /**
+ * @brief Callback invoked by vkvg when releasing caller-provided font memory.
+ */
+typedef void (*vkvg_destroy_func_t)(void* userData);
+
+/**
  * @brief Create a new @ref VkvgFont from an in-memory font buffer (copied internally).
  * @param dev VkvgDevice holding the font cache.
  * @param data Pointer to raw SFNT/TTF/OTF/TTC font bytes.
@@ -355,6 +360,24 @@ vkvg_public VkvgFont        vkvg_font_create_from_file (VkvgDevice dev, const ch
  * @return A new VkvgFont or NULL on failure.
  */
 vkvg_public VkvgFont        vkvg_font_create_from_memory (VkvgDevice dev, const void* data, size_t size, int faceIndex);
+/**
+ * @brief Create or reuse a @ref VkvgFont from caller-retained font memory without copying when cached by @p cacheKey.
+ *
+ * When @p cacheKey is non-zero and @p destroyFn is provided, vkvg retains @p data/@p userData directly without
+ * copying or scanning the buffer and invokes @p destroyFn(userData) when the cached face buffer is released (or
+ * immediately on cache hit or error).
+ * @param dev VkvgDevice holding the font cache.
+ * @param data Pointer to raw SFNT/TTF/OTF/TTC font bytes.
+ * @param size Size of the font data in bytes.
+ * @param faceIndex Face index within the font (0 for single-face fonts).
+ * @param cacheKey Stable non-zero identity key for deduplicating @p data without hashing its bytes.
+ * @param destroyFn Optional release callback receiving @p userData.
+ * @param userData Opaque context pointer passed to @p destroyFn.
+ * @return A new VkvgFont or NULL on failure.
+ */
+vkvg_public VkvgFont        vkvg_font_create_from_memory_with_key (VkvgDevice dev, const void* data, size_t size,
+                                                                   int faceIndex, uint64_t cacheKey,
+                                                                   vkvg_destroy_func_t destroyFn, void* userData);
 /**
  * @brief Get underlying font face object pointer, if freetype is enable, the FT_Face will be returned.
  * @param font a valid VkvgFont.
@@ -717,6 +740,10 @@ vkvg_public VkvgDevice vkvg_device_reference(VkvgDevice dev);
  * @return The reference count on this device.
  */
 vkvg_public uint32_t vkvg_device_get_reference_count(VkvgDevice dev);
+/**
+ * @brief Return the underlying VkhDevice handle owned by @p dev, or NULL if invalid.
+ */
+vkvg_public void* vkvg_device_get_vkhd(VkvgDevice dev);
 
 /**
  * @brief query required instance extensions for vkvg.
