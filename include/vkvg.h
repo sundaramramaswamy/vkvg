@@ -741,6 +741,23 @@ vkvg_public VkvgDevice vkvg_device_reference(VkvgDevice dev);
  */
 vkvg_public uint32_t vkvg_device_get_reference_count(VkvgDevice dev);
 /**
+ * @brief Allocate a device-local VkImage (pooled via VMA when enabled) and optional VkImageView without aborting.
+ * @param dev Valid VkvgDevice whose allocator and VkDevice back the image.
+ * @param imgInfo Caller-populated VkImageCreateInfo.
+ * @param aspectFlags Image view aspect flags, or 0 to skip creating a VkImageView.
+ * @param outImage Receives the created VkImage.
+ * @param outView Receives the created VkImageView when @p aspectFlags != 0 (may be NULL if @p aspectFlags == 0).
+ * @param outAlloc Receives the opaque backing allocation handle for @ref vkvg_device_destroy_vk_image.
+ * @return VK_SUCCESS on success or a Vulkan error code with no leaked handles.
+ */
+vkvg_public VkResult vkvg_device_create_vk_image(VkvgDevice dev, const VkImageCreateInfo* imgInfo,
+                                                 VkImageAspectFlags aspectFlags, VkImage* outImage,
+                                                 VkImageView* outView, void** outAlloc);
+/**
+ * @brief Destroy a VkImage, optional VkImageView, and backing allocation created by @ref vkvg_device_create_vk_image.
+ */
+vkvg_public void vkvg_device_destroy_vk_image(VkvgDevice dev, VkImage image, VkImageView view, void* alloc);
+/**
  * @brief Return the underlying VkhDevice handle owned by @p dev, or NULL if invalid.
  */
 vkvg_public void* vkvg_device_get_vkhd(VkvgDevice dev);

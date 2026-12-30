@@ -5,6 +5,7 @@
 #include "vkvg_device_internal.h"
 #include "vkvg_context_internal.h"
 #include "vkvg_surface_internal.h"
+#include "vkh_device.h"
 #include "vkh_queue.h"
 #include "vkh_phyinfo.h"
 #include "vk_mem_alloc.h"
@@ -398,6 +399,23 @@ VkvgDevice vkvg_device_create(vkvg_device_create_info_t* info) {
         dev->vkhDev = vkh_device_import(info->inst, info->phy, info->vkdev);
     }
 
+#ifdef VKH_USE_VMA
+    if (dev->vkhDev && dev->vkhDev->allocator) {
+        vmaDestroyAllocator(dev->vkhDev->allocator);
+        VmaAllocatorCreateInfo allocatorInfo = {
+            .physicalDevice              = info->phy,
+            .device                      = info->vkdev,
+            .preferredLargeHeapBlockSize = 4ULL * 1024ULL * 1024ULL,
+        };
+        if (vmaCreateAllocator(&allocatorInfo, &dev->vkhDev->allocator) != VK_SUCCESS) {
+            dev->vkhDev->allocator = VK_NULL_HANDLE;
+            dev->status            = VKVG_STATUS_DEVICE_ERROR;
+            atomic_init(&dev->references, 1);
+            return dev;
+        }
+    }
+#endif
+
     _device_init(dev, info);
 
     dev->surfaceClasses = array_create_SurfaceClass(2);
@@ -482,6 +500,113 @@ uint32_t vkvg_device_get_reference_count(VkvgDevice dev) {
     if (vkvg_device_status(dev))
         return 0;
     return atomic_load_explicit(&dev->references, memory_order_relaxed);
+}
+VkResult vkvg_device_create_vk_image(VkvgDevice dev, const VkImageCreateInfo* imgInfo, VkImageAspectFlags aspectFlags,
+                                     VkImage* outImage, VkImageView* outView, void** outAlloc) {
+    if (outImage)
+        *outImage = VK_NULL_HANDLE;
+    if (outView)
+        *outView = VK_NULL_HANDLE;
+    if (outAlloc)
+        *outAlloc = NULL;
+    if (vkvg_device_status(dev) || !imgInfo || !outImage || !outAlloc || (aspectFlags != 0 && !outView))
+        return VK_ERROR_INITIALIZATION_FAILED;
+
+    VkResult res = VK_SUCCESS;
+#ifdef VKH_USE_VMA
+    if (!dev->vkhDev || !dev->vkhDev->allocator)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VmaAllocationCreateInfo allocInfo = {.usage = VMA_MEMORY_USAGE_GPU_ONLY};
+    VmaAllocation           alloc     = VK_NULL_HANDLE;
+    res = vmaCreateImage(dev->vkhDev->allocator, imgInfo, &allocInfo, outImage, &alloc, NULL);
+    if (res != VK_SUCCESS) {
+        *outImage = VK_NULL_HANDLE;
+        return res;
+    }
+#else
+    res = vkCreateImage(dev->vkDev, imgInfo, NULL, outImage);
+    if (res != VK_SUCCESS) {
+        *outImage = VK_NULL_HANDLE;
+        return res;
+    }
+    VkMemoryRequirements memReq;
+    vkGetImageMemoryRequirements(dev->vkDev, *outImage, &memReq);
+    VkMemoryAllocateInfo memAllocInfo = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = memReq.size};
+    if (!vkh_memory_type_from_properties(&dev->phyMemProps, memReq.memoryTypeBits, VKH_MEMORY_USAGE_GPU_ONLY,
+                                         &memAllocInfo.memoryTypeIndex) &&
+        !vkh_memory_type_from_properties(&dev->phyMemProps, memReq.memoryTypeBits, 0,
+                                         &memAllocInfo.memoryTypeIndex)) {
+        vkDestroyImage(dev->vkDev, *outImage, NULL);
+        *outImage = VK_NULL_HANDLE;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    VkDeviceMemory* memBox = (VkDeviceMemory*)malloc(sizeof(VkDeviceMemory));
+    if (!memBox) {
+        vkDestroyImage(dev->vkDev, *outImage, NULL);
+        *outImage = VK_NULL_HANDLE;
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    *memBox = VK_NULL_HANDLE;
+    res     = vkAllocateMemory(dev->vkDev, &memAllocInfo, NULL, memBox);
+    if (res != VK_SUCCESS) {
+        free(memBox);
+        vkDestroyImage(dev->vkDev, *outImage, NULL);
+        *outImage = VK_NULL_HANDLE;
+        return res;
+    }
+    res = vkBindImageMemory(dev->vkDev, *outImage, *memBox, 0);
+    if (res != VK_SUCCESS) {
+        vkFreeMemory(dev->vkDev, *memBox, NULL);
+        free(memBox);
+        vkDestroyImage(dev->vkDev, *outImage, NULL);
+        *outImage = VK_NULL_HANDLE;
+        return res;
+    }
+    void* alloc = memBox;
+#endif
+
+    if (aspectFlags != 0) {
+        VkImageViewCreateInfo viewInfo = {.sType            = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                          .image            = *outImage,
+                                          .viewType         = VK_IMAGE_VIEW_TYPE_2D,
+                                          .format           = imgInfo->format,
+                                          .subresourceRange = {aspectFlags, 0, 1, 0, 1}};
+        res = vkCreateImageView(dev->vkDev, &viewInfo, NULL, outView);
+        if (res != VK_SUCCESS) {
+#ifdef VKH_USE_VMA
+            vmaDestroyImage(dev->vkhDev->allocator, *outImage, alloc);
+#else
+            vkDestroyImage(dev->vkDev, *outImage, NULL);
+            vkFreeMemory(dev->vkDev, *memBox, NULL);
+            free(memBox);
+#endif
+            *outImage = VK_NULL_HANDLE;
+            *outView  = VK_NULL_HANDLE;
+            return res;
+        }
+    }
+
+    *outAlloc = (void*)alloc;
+    return VK_SUCCESS;
+}
+void vkvg_device_destroy_vk_image(VkvgDevice dev, VkImage image, VkImageView view, void* alloc) {
+    if (vkvg_device_status(dev))
+        return;
+    if (view != VK_NULL_HANDLE)
+        vkDestroyImageView(dev->vkDev, view, NULL);
+#ifdef VKH_USE_VMA
+    if (dev->vkhDev && dev->vkhDev->allocator && (image != VK_NULL_HANDLE || alloc != NULL))
+        vmaDestroyImage(dev->vkhDev->allocator, image, (VmaAllocation)alloc);
+#else
+    if (image != VK_NULL_HANDLE)
+        vkDestroyImage(dev->vkDev, image, NULL);
+    if (alloc) {
+        VkDeviceMemory* memBox = (VkDeviceMemory*)alloc;
+        if (*memBox != VK_NULL_HANDLE)
+            vkFreeMemory(dev->vkDev, *memBox, NULL);
+        free(memBox);
+    }
+#endif
 }
 
 #if VKVG_DBG_STATS
