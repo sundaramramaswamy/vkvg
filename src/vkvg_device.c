@@ -15,16 +15,27 @@
             enabledExts[enabledExtsCount++] = #ext;                                                                    \
     }
 
+static bool _get_extension_is_supported(VkExtensionProperties* pExtensionProperties, uint32_t extensionCount,
+                                        const char* name) {
+    for (uint32_t i = 0; i < extensionCount; i++) {
+        if (strcmp(name, pExtensionProperties[i].extensionName) == 0)
+            return true;
+    }
+    return false;
+}
+
 #define _CHECK_INST_EXT(ext)                                                                                           \
-    if (vkh_instance_extension_supported(#ext)) {                                                                      \
-        if (pExtensions)                                                                                               \
-            pExtensions[*pExtCount] = #ext;                                                                            \
-        (*pExtCount)++;                                                                                                \
+    {                                                                                                                  \
+        if (_get_extension_is_supported(instExtProps, instExtCount, #ext)) {                                           \
+            if (pExtensions)                                                                                           \
+                pExtensions[*pExtCount] = #ext;                                                                        \
+            (*pExtCount)++;                                                                                            \
+        }                                                                                                              \
     }
 
 #define _CHECK_DEV_EXT(ext)                                                                                            \
     {                                                                                                                  \
-        if (_get_dev_extension_is_supported(pExtensionProperties, extensionCount, #ext)) {                             \
+        if (_get_extension_is_supported(pExtensionProperties, extensionCount, #ext)) {                                 \
             if (pExtensions)                                                                                           \
                 pExtensions[*pExtCount] = #ext;                                                                        \
             (*pExtCount)++;                                                                                            \
@@ -130,34 +141,66 @@ void _device_init(VkvgDevice dev, const vkvg_device_create_info_t* info) {
 void vkvg_get_required_instance_extensions(const char** pExtensions, uint32_t* pExtCount) {
     *pExtCount = 0;
 
-    vkh_instance_extensions_check_init();
+#if !defined(VK_VERSION_1_1) || (defined(DEBUG) && defined(VKVG_DBG_UTILS))
+    uint32_t               cap          = 64;
+    uint32_t               instExtCount = cap;
+    VkExtensionProperties* instExtProps = (VkExtensionProperties*)malloc(cap * sizeof(VkExtensionProperties));
+    if (!instExtProps)
+        return;
 
-#if defined(DEBUG) && defined(VKVG_DBG_UTILS)
-    _CHECK_INST_EXT(VK_EXT_debug_utils)
-#endif
-    _CHECK_INST_EXT(VK_KHR_get_physical_device_properties2)
-
-    vkh_instance_extensions_check_release();
-}
-
-bool _get_dev_extension_is_supported(VkExtensionProperties* pExtensionProperties, uint32_t extensionCount,
-                                     const char* name) {
-    for (uint32_t i = 0; i < extensionCount; i++) {
-        if (strcmp(name, pExtensionProperties[i].extensionName) == 0)
-            return true;
+    VkResult res = vkEnumerateInstanceExtensionProperties(NULL, &instExtCount, instExtProps);
+    while (res == VK_INCOMPLETE) {
+        cap *= 2;
+        VkExtensionProperties* grown =
+            (VkExtensionProperties*)realloc(instExtProps, cap * sizeof(VkExtensionProperties));
+        if (!grown) {
+            free(instExtProps);
+            return;
+        }
+        instExtProps = grown;
+        instExtCount = cap;
+        res = vkEnumerateInstanceExtensionProperties(NULL, &instExtCount, instExtProps);
     }
-    return false;
+    if (res == VK_SUCCESS) {
+#if defined(DEBUG) && defined(VKVG_DBG_UTILS)
+        _CHECK_INST_EXT(VK_EXT_debug_utils)
+#endif
+#ifndef VK_VERSION_1_1
+        _CHECK_INST_EXT(VK_KHR_get_physical_device_properties2)
+#endif
+    }
+    free(instExtProps);
+#else
+    (void)pExtensions;
+#endif
 }
 
 vkvg_status_t vkvg_get_required_device_extensions(VkPhysicalDevice phy, const char** pExtensions, uint32_t* pExtCount) {
-    VkExtensionProperties* pExtensionProperties;
-    uint32_t               extensionCount;
+    uint32_t               cap                  = 256;
+    uint32_t               extensionCount       = cap;
+    VkExtensionProperties* pExtensionProperties = (VkExtensionProperties*)malloc(cap * sizeof(VkExtensionProperties));
+    if (!pExtensionProperties)
+        return VKVG_STATUS_NO_MEMORY;
 
     *pExtCount = 0;
 
-    VK_CHECK_RESULT(vkEnumerateDeviceExtensionProperties(phy, NULL, &extensionCount, NULL));
-    pExtensionProperties = (VkExtensionProperties*)malloc(extensionCount * sizeof(VkExtensionProperties));
-    VK_CHECK_RESULT(vkEnumerateDeviceExtensionProperties(phy, NULL, &extensionCount, pExtensionProperties));
+    VkResult res = vkEnumerateDeviceExtensionProperties(phy, NULL, &extensionCount, pExtensionProperties);
+    while (res == VK_INCOMPLETE) {
+        cap *= 2;
+        VkExtensionProperties* grown =
+            (VkExtensionProperties*)realloc(pExtensionProperties, cap * sizeof(VkExtensionProperties));
+        if (!grown) {
+            free(pExtensionProperties);
+            return VKVG_STATUS_NO_MEMORY;
+        }
+        pExtensionProperties = grown;
+        extensionCount       = cap;
+        res = vkEnumerateDeviceExtensionProperties(phy, NULL, &extensionCount, pExtensionProperties);
+    }
+    if (res != VK_SUCCESS) {
+        free(pExtensionProperties);
+        return VKVG_STATUS_DEVICE_ERROR;
+    }
 
     // https://vulkan.lunarg.com/doc/view/1.2.162.0/mac/1.2-extensions/vkspec.html#VK_KHR_portability_subset
     _CHECK_DEV_EXT(VK_KHR_portability_subset);
