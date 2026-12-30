@@ -75,6 +75,8 @@ typedef struct _vkvg_device_t {
 
 
     VkPipelineCache       pipelineCache;  /**< speed up startup by caching configured pipelines on disk */
+    char                  pipelineCachePath[512];
+    size_t                pipelineCacheSavedSize;
     VkPipelineLayout      pipelineLayout; /**< layout common to all pipelines */
     VkDescriptorSetLayout dslFont;        /**< font cache descriptors layout */
     VkDescriptorSetLayout dslSrc;         /**< context source surface descriptors layout */
@@ -121,7 +123,8 @@ bool _device_init_function_pointers(VkvgDevice dev);
 void _device_create_empty_texture(VkvgDevice dev, VkFormat format, VkImageTiling tiling);
 void _device_get_best_image_tiling(VkvgDevice dev, VkFormat format, VkImageTiling* pTiling);
 void _device_check_best_image_tiling(VkvgDevice dev, VkFormat format);
-void _device_create_pipeline_cache(VkvgDevice dev);
+void _device_create_pipeline_cache(VkvgDevice dev, const VkPhysicalDeviceProperties* phyProps);
+void _device_save_pipeline_cache(VkvgDevice dev);
 VkRenderPass _device_createRenderPassMS(VkvgDevice dev, VkAttachmentLoadOp loadOp, VkAttachmentLoadOp stencilLoadOp);
 VkRenderPass _device_createRenderPassNoResolve(VkvgDevice dev, VkAttachmentLoadOp loadOp,
                                                VkAttachmentLoadOp stencilLoadOp);

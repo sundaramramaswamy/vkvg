@@ -565,6 +565,55 @@ void _setupPipelines(surface_class* surf) {
 
     vkDestroyShaderModule(dev->vkDev, modVert, NULL);
     vkDestroyShaderModule(dev->vkDev, modFrag, NULL);
+
+    _device_save_pipeline_cache(dev);
+}
+
+static uint64_t _fnv1a_64_mix(uint64_t hash, const void* data, size_t size) {
+    const uint8_t* p = (const uint8_t*)data;
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= p[i];
+        hash *= 0x00000100000001B3ULL;
+    }
+    return hash;
+}
+
+uint64_t _surface_shaders_hash(void) {
+    uint64_t h   = 0xcbf29ce484222325ULL;
+    uint32_t cfg = (uint32_t)sizeof(void*);
+#ifdef VKVG_PREMULT_ALPHA
+    cfg |= 0x100u;
+#endif
+#ifdef VKVG_FP16
+    cfg |= 0x200u;
+#endif
+#ifdef VKVG_USE_SLUG
+    cfg |= 0x400u;
+#endif
+#ifdef VKVG_ENABLE_VK_SCALAR_BLOCK_LAYOUT
+    cfg |= 0x800u;
+#endif
+#if defined(VKVG_LCD_FONT_FILTER) && defined(FT_CONFIG_OPTION_SUBPIXEL_RENDERING)
+    cfg |= 0x1000u;
+#endif
+#ifdef VKVG_WIRED_DEBUG
+    cfg |= 0x2000u;
+#endif
+    h = _fnv1a_64_mix(h, &cfg, sizeof(cfg));
+    h = _fnv1a_64_mix(h, vkvg_main_vert_spv, vkvg_main_vert_spv_len);
+#if defined(VKVG_LCD_FONT_FILTER) && defined(FT_CONFIG_OPTION_SUBPIXEL_RENDERING)
+    h = _fnv1a_64_mix(h, vkvg_main_lcd_frag_spv, vkvg_main_lcd_frag_spv_len);
+#else
+    h = _fnv1a_64_mix(h, vkvg_main_frag_spv, vkvg_main_frag_spv_len);
+#endif
+#ifdef VKVG_USE_SLUG
+    h = _fnv1a_64_mix(h, vkvg_slug_vert_spv, vkvg_slug_vert_spv_len);
+    h = _fnv1a_64_mix(h, vkvg_slug_frag_spv, vkvg_slug_frag_spv_len);
+#endif
+#ifdef VKVG_WIRED_DEBUG
+    h = _fnv1a_64_mix(h, wired_frag_spv, wired_frag_spv_len);
+#endif
+    return h;
 }
 
 void _create_surface_main_image(VkvgSurface surf) {

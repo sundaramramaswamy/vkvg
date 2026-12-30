@@ -110,7 +110,7 @@ void _device_init(VkvgDevice dev, const vkvg_device_create_info_t* info) {
     dev->cmd     = vkh_cmd_buff_create(dev->vkhDev, dev->cmdPool, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
     dev->fence   = vkh_fence_create_signaled(dev->vkhDev);
 
-    //_device_create_pipeline_cache(dev);
+    _device_create_pipeline_cache(dev, &phyProps);
     _device_createDescriptorSetLayout (dev);
     _fonts_cache_create (dev, info->fontsDirectories, info->fontCacheMaxPages);
     _device_allocalte_dummy_descriptors(dev);
@@ -442,6 +442,7 @@ void vkvg_device_destroy(VkvgDevice dev) {
     vkDestroyDescriptorSetLayout(dev->vkDev, dev->dslSrc, NULL);
 
     vkDestroyPipelineLayout(dev->vkDev, dev->pipelineLayout, NULL);
+    _device_save_pipeline_cache(dev);
     vkDestroyPipelineCache(dev->vkDev, dev->pipelineCache, NULL);
 
     vkWaitForFences(dev->vkDev, 1, &dev->fence, VK_TRUE, UINT64_MAX);

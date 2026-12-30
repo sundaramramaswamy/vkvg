@@ -87,6 +87,7 @@ void        _create_surface_images(VkvgSurface surf);
 VkvgSurface _create_surface(VkvgDevice dev, VkFormat format, VkSampleCountFlags samples);
 void        _surface_submit_cmd(VkvgSurface surf);
 
+uint64_t    _surface_shaders_hash(void);
 void        _destroy_surface_class (surface_class* surf);
 // bool _surface_wait_cmd (VkvgSurface surf);
 #endif

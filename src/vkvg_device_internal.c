@@ -10,6 +10,12 @@
 
 #include "vkvg_device_internal.h"
 #include "vkvg_context_internal.h"
+#include "vkvg_surface_internal.h"
+
+#include <inttypes.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 uint32_t vkvg_log_level = VKVG_LOG_DEBUG;
 #ifdef VKVG_WIRED_DEBUG
@@ -53,11 +59,216 @@ bool _device_try_get_phyinfo(VkhPhyInfo* phys, uint32_t phyCount, VkPhysicalDevi
     }
     return false;
 }
-// TODO:save/reload cache in user temp directory
-void _device_create_pipeline_cache(VkvgDevice dev) {
+static bool _device_get_cache_dir(char* dir, size_t cap) {
+#if defined(_WIN32)
+    DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", dir, (DWORD)cap);
+    if (n > 0 && n < cap) {
+        int w = snprintf(dir + n, cap - n, "\\vkvg");
+        if (w > 0 && (size_t)w < (cap - n))
+            return true;
+    }
+    n = GetTempPathA((DWORD)cap, dir);
+    if (n > 0 && n < cap) {
+        while (n > 0 && (dir[n - 1] == '\\' || dir[n - 1] == '/'))
+            dir[--n] = '\0';
+        int w = snprintf(dir + n, cap - n, "\\vkvg");
+        if (w > 0 && (size_t)w < (cap - n))
+            return true;
+    }
+    return false;
+#elif defined(__APPLE__)
+    const char* home = getenv("HOME");
+    if (home && home[0] != '\0') {
+        int w = snprintf(dir, cap, "%s/Library/Caches/vkvg", home);
+        if (w > 0 && (size_t)w < cap)
+            return true;
+    }
+    const char* tmp = getenv("TMPDIR");
+    if (tmp && tmp[0] != '\0') {
+        size_t len = strlen(tmp);
+        while (len > 1 && tmp[len - 1] == '/')
+            len--;
+        int w = snprintf(dir, cap, "%.*s/vkvg", (int)len, tmp);
+        if (w > 0 && (size_t)w < cap)
+            return true;
+    }
+    return snprintf(dir, cap, "/tmp/vkvg") > 0;
+#else
+    const char* xdg = getenv("XDG_CACHE_HOME");
+    if (xdg && xdg[0] != '\0') {
+        int w = snprintf(dir, cap, "%s/vkvg", xdg);
+        if (w > 0 && (size_t)w < cap)
+            return true;
+    }
+    const char* home = getenv("HOME");
+    if (home && home[0] != '\0') {
+        int w = snprintf(dir, cap, "%s/.cache/vkvg", home);
+        if (w > 0 && (size_t)w < cap)
+            return true;
+    }
+    return snprintf(dir, cap, "/tmp/vkvg") > 0;
+#endif
+}
 
-    VkPipelineCacheCreateInfo pipelineCacheCreateInfo = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-    VK_CHECK_RESULT(vkCreatePipelineCache(dev->vkDev, &pipelineCacheCreateInfo, NULL, &dev->pipelineCache));
+static bool _device_build_pipeline_cache_path(char* out, size_t cap, const VkPhysicalDeviceProperties* phyProps,
+                                              uint64_t shaderHash) {
+    char cacheDir[256];
+    if (!_device_get_cache_dir(cacheDir, sizeof(cacheDir)))
+        return false;
+
+    char uuidHex[VK_UUID_SIZE * 2 + 1];
+    for (uint32_t i = 0; i < VK_UUID_SIZE; ++i)
+        snprintf(uuidHex + (i * 2), 3, "%02x", phyProps->pipelineCacheUUID[i]);
+
+    const char sep =
+#if defined(_WIN32)
+        '\\';
+#else
+        '/';
+#endif
+    int w = snprintf(out, cap, "%s%cvkvg_pc_%04x_%04x_%s_%016" PRIx64 ".bin", cacheDir, sep, phyProps->vendorID,
+                     phyProps->deviceID, uuidHex, shaderHash);
+    return w > 0 && (size_t)w < cap;
+}
+
+void _device_create_pipeline_cache(VkvgDevice dev, const VkPhysicalDeviceProperties* phyProps) {
+    dev->pipelineCache          = VK_NULL_HANDLE;
+    dev->pipelineCachePath[0]   = '\0';
+    dev->pipelineCacheSavedSize = 0;
+
+    void*  initialData     = NULL;
+    size_t initialDataSize = 0;
+
+    if (phyProps && _device_build_pipeline_cache_path(dev->pipelineCachePath, sizeof(dev->pipelineCachePath), phyProps,
+                                                      _surface_shaders_hash())) {
+        FILE* f = fopen(dev->pipelineCachePath, "rb");
+        if (f) {
+            if (fseek(f, 0, SEEK_END) == 0) {
+                long fsize = ftell(f);
+                if (fsize >= (long)sizeof(VkPipelineCacheHeaderVersionOne) && fsize <= (64L * 1024L * 1024L) &&
+                    fseek(f, 0, SEEK_SET) == 0) {
+                    void* buf = malloc((size_t)fsize);
+                    if (buf) {
+                        if (fread(buf, 1, (size_t)fsize, f) == (size_t)fsize) {
+                            VkPipelineCacheHeaderVersionOne hdr;
+                            memcpy(&hdr, buf, sizeof(hdr));
+                            if (hdr.headerSize >= sizeof(hdr) &&
+                                hdr.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+                                hdr.vendorID == phyProps->vendorID && hdr.deviceID == phyProps->deviceID &&
+                                memcmp(hdr.pipelineCacheUUID, phyProps->pipelineCacheUUID, VK_UUID_SIZE) == 0) {
+                                initialData     = buf;
+                                initialDataSize = (size_t)fsize;
+                                buf             = NULL;
+                            }
+                        }
+                        free(buf);
+                    }
+                }
+            }
+            fclose(f);
+        }
+    }
+
+    VkPipelineCacheCreateInfo pipelineCacheCreateInfo = {.sType           = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+                                                       .initialDataSize = initialDataSize,
+                                                       .pInitialData    = initialData};
+    VkResult res = vkCreatePipelineCache(dev->vkDev, &pipelineCacheCreateInfo, NULL, &dev->pipelineCache);
+    if (res != VK_SUCCESS && initialData != NULL) {
+        initialDataSize                         = 0;
+        pipelineCacheCreateInfo.initialDataSize = 0;
+        pipelineCacheCreateInfo.pInitialData    = NULL;
+        res = vkCreatePipelineCache(dev->vkDev, &pipelineCacheCreateInfo, NULL, &dev->pipelineCache);
+    }
+    free(initialData);
+
+    if (res == VK_SUCCESS)
+        dev->pipelineCacheSavedSize = initialDataSize;
+    else
+        dev->pipelineCache = VK_NULL_HANDLE;
+}
+
+void _device_save_pipeline_cache(VkvgDevice dev) {
+    if (!dev || dev->pipelineCache == VK_NULL_HANDLE || dev->pipelineCachePath[0] == '\0')
+        return;
+
+    LOCK_DEVICE
+
+    size_t dataSize = 0;
+    if (vkGetPipelineCacheData(dev->vkDev, dev->pipelineCache, &dataSize, NULL) != VK_SUCCESS ||
+        dataSize <= sizeof(VkPipelineCacheHeaderVersionOne) || dataSize == dev->pipelineCacheSavedSize) {
+        UNLOCK_DEVICE
+        return;
+    }
+
+    void* data = malloc(dataSize);
+    if (!data) {
+        UNLOCK_DEVICE
+        return;
+    }
+
+    if (vkGetPipelineCacheData(dev->vkDev, dev->pipelineCache, &dataSize, data) != VK_SUCCESS ||
+        dataSize <= sizeof(VkPipelineCacheHeaderVersionOne)) {
+        free(data);
+        UNLOCK_DEVICE
+        return;
+    }
+
+    char dirBuf[512];
+    memcpy(dirBuf, dev->pipelineCachePath, sizeof(dirBuf));
+    char* lastSlash = strrchr(dirBuf, '/');
+    char* lastBack  = strrchr(dirBuf, '\\');
+    char* sep       = (lastBack && (!lastSlash || lastBack > lastSlash)) ? lastBack : lastSlash;
+    if (!sep || !create_dir_tree((sep[0] = '\0', dirBuf))) {
+        free(data);
+        UNLOCK_DEVICE
+        return;
+    }
+
+    char tmpPath[560];
+#if defined(_WIN32)
+    unsigned long pid = (unsigned long)GetCurrentProcessId();
+#else
+    unsigned long pid = (unsigned long)getpid();
+#endif
+    int w = snprintf(tmpPath, sizeof(tmpPath), "%s.%lu.tmp", dev->pipelineCachePath, pid);
+    if (w <= 0 || (size_t)w >= sizeof(tmpPath)) {
+        free(data);
+        UNLOCK_DEVICE
+        return;
+    }
+
+    FILE* f = fopen(tmpPath, "wb");
+    if (!f) {
+        free(data);
+        UNLOCK_DEVICE
+        return;
+    }
+
+    size_t written = fwrite(data, 1, dataSize, f);
+    bool   ok      = (fclose(f) == 0 && written == dataSize);
+    free(data);
+
+    if (ok) {
+#if defined(_WIN32)
+        if (MoveFileExA(tmpPath, dev->pipelineCachePath, MOVEFILE_REPLACE_EXISTING))
+            dev->pipelineCacheSavedSize = dataSize;
+        else
+            DeleteFileA(tmpPath);
+#else
+        if (rename(tmpPath, dev->pipelineCachePath) == 0)
+            dev->pipelineCacheSavedSize = dataSize;
+        else
+            unlink(tmpPath);
+#endif
+    } else {
+#if defined(_WIN32)
+        DeleteFileA(tmpPath);
+#else
+        unlink(tmpPath);
+#endif
+    }
+
+    UNLOCK_DEVICE
 }
 
 void _device_createDescriptorSetLayout(VkvgDevice dev) {

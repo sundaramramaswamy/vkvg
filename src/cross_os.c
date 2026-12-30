@@ -32,15 +32,23 @@ int create_dir_tree(const char* path) {
     char tmp[512];
     size_t len = strlen(path);
 
-    if (len >= sizeof(tmp)) {
-        return false; // Path too long
+    if (len == 0 || len >= sizeof(tmp)) {
+        return false; // Path empty or too long
     }
-    strncpy(tmp, path, len);
+    memcpy(tmp, path, len + 1);
 
     for (size_t i = 0; i < len; i++) {
         if (tmp[i] == '\\') {
             tmp[i] = '/';
         }
+    }
+    while (len > 1 && tmp[len - 1] == '/') {
+#if defined(_WIN32)
+        if (len == 3 && tmp[1] == ':') {
+            break;
+        }
+#endif
+        tmp[--len] = '\0';
     }
 
     for (size_t i = 0; i < len; i++) {
@@ -50,7 +58,7 @@ int create_dir_tree(const char* path) {
             }
 
 #if defined(_WIN32)
-            if (i == 3 && tmp[1] == ':') {
+            if (i == 2 && tmp[1] == ':') {
                 continue;
             }
 #endif
