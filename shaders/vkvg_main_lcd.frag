@@ -27,17 +27,16 @@
 
 layout (set=0, binding = 0) uniform sampler2DArray fontMap;
 layout (set=1, binding = 0) uniform sampler2D		source;
-layout (set=2, binding = 0) uniform _uboGrad {
-	vec4	colors[16];
-	float	stops[16];
-	vec4    cp[2];
-	uint	count;
-}uboGrad;
+layout (std430, set=2, binding = 0) readonly buffer _ssboGrad {
+	vec4 data[];
+} ssboGrad;
 
 layout (location = 0) in vec3	inFontUV;		//if it is a text drawing, inFontUV.z hold fontMap layer
 layout (location = 1) in vec4	inSrc;			//source bounds or color depending on pattern type
 layout (location = 2) in flat int inPatType;	//pattern type
-layout (location = 3) in mat3x2 inMat;
+layout (location = 3) in flat float inOpacity;
+layout (location = 4) in mat3x2 inMat;
+layout (location = 7) in flat uint inGradOffset;
 
 layout (location = 0) out vec4 outFragColor;
 
@@ -66,21 +65,32 @@ void main()
 		);
 		c = texture (source, uv / inSrc.zw);
 		break;
-	case LINEAR:
-		//credit to Nikita Rokotyan for linear grad
-		float  alpha = atan( -uboGrad.cp[1].y + uboGrad.cp[0].y, uboGrad.cp[1].x - uboGrad.cp[0].x );
-		float  gradientStartPosRotatedX = uboGrad.cp[0].x*cos(alpha) - uboGrad.cp[0].y*sin(alpha);
-		float  gradientEndPosRotatedX   = uboGrad.cp[1].x*cos(alpha) - uboGrad.cp[1].y*sin(alpha);
-		float  d = gradientEndPosRotatedX - gradientStartPosRotatedX;
-
-		float y = gl_FragCoord.y;//inSrc.y - gl_FragCoord.y;
-		float x = gl_FragCoord.x;
-		float xLocRotated = x*cos( alpha ) - y*sin( alpha );
-
-		c = mix(uboGrad.colors[0], uboGrad.colors[1], smoothstep( gradientStartPosRotatedX + uboGrad.stops[0].r*d, gradientStartPosRotatedX + uboGrad.stops[1].r*d, xLocRotated ) );
-		for ( int i=1; i<uboGrad.count-1; ++i )
-			c = mix(c, uboGrad.colors[i+1], smoothstep( gradientStartPosRotatedX + uboGrad.stops[i].r*d, gradientStartPosRotatedX + uboGrad.stops[i+1].r*d, xLocRotated ) );
+	case LINEAR: {
+		uint base = inGradOffset;
+		vec4 h0 = ssboGrad.data[base];
+		vec4 h1 = ssboGrad.data[base + 1u];
+		uint count = floatBitsToUint(h1.z);
+		vec2 lp = vec2(
+			inMat[0][0] * gl_FragCoord.x + inMat[1][0] * gl_FragCoord.y + inMat[2][0],
+			inMat[0][1] * gl_FragCoord.x + inMat[1][1] * gl_FragCoord.y + inMat[2][1]
+		);
+		vec2 d = h0.zw - h0.xy;
+		float len2 = dot(d, d);
+		float t = (len2 > 1e-12) ? clamp(dot(lp - h0.xy, d) / len2, 0.0, 1.0) : 1.0;
+		c = (count > 0u) ? ssboGrad.data[base + 2u] : vec4(0.0);
+		for (uint i = 0u; i + 1u < count; ++i) {
+			float a = ssboGrad.data[base + 2u + i * 2u + 1u].x;
+			float b = ssboGrad.data[base + 2u + (i + 1u) * 2u + 1u].x;
+			if (t <= b) {
+				float span = b - a;
+				float f = (span > 1e-7) ? ((t - a) / span) : 1.0;
+				c = mix(ssboGrad.data[base + 2u + i * 2u], ssboGrad.data[base + 2u + (i + 1u) * 2u], f);
+				break;
+			}
+			c = ssboGrad.data[base + 2u + (i + 1u) * 2u];
+		}
 		break;
+	}
 	case RADIAL:
 		break;
 	}

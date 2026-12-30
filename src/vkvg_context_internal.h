@@ -78,6 +78,8 @@ typedef enum {
 } vkvg_pipe_kind_t;
 #endif
 
+#define VKVG_GRAD_INIT_WORDS 256
+
 typedef struct {
     vec4          source;
     vec2          size;
@@ -85,6 +87,9 @@ typedef struct {
     float         opacity;
     vkvg_matrix_t mat;
     vkvg_matrix_t matInv;
+    vkvg_matrix_t patMat;
+    uint32_t      gradOffset;
+    uint32_t      _pad;
 } push_constants;
 
 /* context.curClipState may be one of the following, it's set
@@ -213,6 +218,18 @@ typedef struct _vkvg_context_t {
     vkvg_context_save_t* pSavedCtxs; // saved ctx stack
 
 
+    VkDescriptorPool     descPool;
+    VkDescriptorSet      dsGrad;
+    vkh_buffer_t         gradBuffer;
+    vec4*                gradCache;
+    uint32_t             gradWordCount;
+    uint32_t             curGradWordOffset;
+    uint32_t             sizeGradCache;
+    uint32_t             sizeGradBuf;
+    VkvgPattern          lastGradPattern;
+    uint32_t             lastGradVersion;
+    uint32_t             lastGradOffset;
+
     uint32_t         sizeIBO;        // size of vk ibo
     uint32_t         sizeIndices;    // reserved size
     uint32_t         sizeVBO;        // size of vk vbo size
@@ -312,6 +329,9 @@ void _fill_non_zero(VkvgContext ctx);
 void _draw_full_screen_quad(VkvgContext ctx, vec4* scissor);
 
 void _create_gradient_buff(VkvgContext ctx);
+void _context_update_grad_desc_set(VkvgContext ctx);
+void _ensure_grad_uploaded(VkvgContext ctx);
+void _check_grad_size(VkvgContext ctx);
 void _create_vertices_buff(VkvgContext ctx);
 void _add_vertex(VkvgContext ctx, Vertex v);
 void _add_vertexf(VkvgContext ctx, float x, float y);

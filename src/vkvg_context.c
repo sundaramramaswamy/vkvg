@@ -61,7 +61,14 @@ void _init_ctx(VkvgContext ctx) {
                                                             VKVG_PATTERN_TYPE_SOLID,
                                                             1.0f,
                                                             VKVG_IDENTITY_MATRIX,
-                                                            VKVG_IDENTITY_MATRIX};
+                                                            VKVG_IDENTITY_MATRIX,
+                                                            VKVG_IDENTITY_MATRIX,
+                                                            0u,
+                                                            0u};
+    ctx->gradWordCount = ctx->curGradWordOffset = 0u;
+    ctx->lastGradPattern                        = NULL;
+    ctx->lastGradVersion                        = 0u;
+    ctx->lastGradOffset                         = 0u;
     ctx->clearRect                       = (VkClearRect){{{0}, {ctx->pSurf->width, ctx->pSurf->height}}, 0, 1};
     memcpy(ctx->clearValues, CLEAR_VALUES_INIT, sizeof(ctx->clearValues));
     ctx->renderPassBeginInfo.framebuffer = ctx->pSurf->fb;
@@ -92,7 +99,7 @@ void _init_ctx(VkvgContext ctx) {
 
 VkvgContext vkvg_create(VkvgSurface surf) {
     LOG(VKVG_LOG_INFO, "CREATE Context\n");
-    if (vkvg_surface_status(surf)) {
+    if (vkvg_surface_status(surf) || surf->fb == VK_NULL_HANDLE) {
         LOGE("CREATE Context failed, invalid surface\n");
         return (VkvgContext)&_vkvg_status_invalid_surface;
     }
@@ -180,6 +187,7 @@ VkvgContext vkvg_create(VkvgSurface surf) {
 #endif
 
     _create_vertices_buff(ctx);
+    _create_gradient_buff(ctx);
     _create_cmd_buff(ctx);
 
     _clear_path(ctx);
@@ -226,7 +234,6 @@ void vkvg_context_begin_external_frame(VkvgContext ctx, VkvgSurface surf, VkSema
     VkvgSurface oldSurf = ctx->pSurf;
     ctx->pSurf          = surf;
     surf->newSurf       = true;
-    surf->gradCount     = 0;
     if (invalidateImage && surf->img)
         surf->img->layout = VK_IMAGE_LAYOUT_UNDEFINED;
 
@@ -282,7 +289,6 @@ void vkvg_context_end_external_frame(VkvgContext ctx, VkCommandBuffer* outCmd, V
         ctx->currentFont = NULL;
     }
     if (ctx->pSurf) {
-        ctx->pSurf->gradCount = 0;
         VkvgSurface doneSurf  = ctx->pSurf;
         ctx->pSurf            = NULL;
         vkvg_surface_destroy(doneSurf);
@@ -1082,6 +1088,8 @@ void _fill_preserve(VkvgContext ctx) {
 
     if (ctx->curFillRule == VKVG_FILL_RULE_EVEN_ODD) {
         _emit_draw_cmd_undrawn_vertices(ctx);
+        _ensure_grad_uploaded(ctx);
+        _check_grad_size(ctx);
         vec4 bounds = {FLT_MAX, FLT_MAX, FLT_MIN, FLT_MIN};
         _poly_fill(ctx, &bounds);
         _bind_draw_pipeline(ctx);
@@ -1286,6 +1294,10 @@ void vkvg_paint(VkvgContext ctx) {
 #ifdef VKVG_USE_SLUG
     _flush_pending_slug_draws(ctx);
 #endif
+    _ensure_grad_uploaded(ctx);
+    _check_grad_size(ctx);
+    if (ctx->vertCount + 3 > ctx->sizeVBO)
+        _flush_cmd_buff(ctx);
     _ensure_renderpass_is_started(ctx);
 #ifdef VKVG_USE_SLUG
     _ensure_main_pipeline_bound(ctx);
@@ -1324,16 +1336,24 @@ void vkvg_set_source_surface(VkvgContext ctx, VkvgSurface surf, float x, float y
     if (vkvg_status(ctx) || vkvg_surface_status(surf))
         return;
     RECORD(ctx, VKVG_CMD_SET_SOURCE_SURFACE, x, y, surf);
-    ctx->pushConsts.source.x = x;
-    ctx->pushConsts.source.y = y;
     if (ctx->pattern && ctx->pattern->type == VKVG_PATTERN_TYPE_SURFACE
             && ((surface_pattern_t*)ctx->pattern)->surf == surf) {
         //only update x,y if current pattern is same surface
         _emit_draw_cmd_undrawn_vertices(ctx);
-        ctx->pushCstDirty = true;
+        ctx->pushConsts.source.x = x;
+        ctx->pushConsts.source.y = y;
+        ctx->pushCstDirty        = true;
+        surface_pattern_t* sp    = (surface_pattern_t*)ctx->pattern;
+        if (sp->samplerIsDirty)
+            _surface_pattern_update_sampler(sp);
+        if (ctx->cmdStarted && sp->surf != ctx->pSurf &&
+            sp->surf->img->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            _flush_cmd_buff(ctx);
         return;
     }
 
+    ctx->pushConsts.source.x = x;
+    ctx->pushConsts.source.y = y;
     VkvgPattern pat = vkvg_pattern_create_for_surface(surf);
     _update_cur_pattern(ctx, pat);
 }
@@ -1341,6 +1361,16 @@ void vkvg_set_source(VkvgContext ctx, VkvgPattern pat) {
     if (vkvg_status(ctx) || vkvg_pattern_status(pat))
         return;
     RECORD(ctx, VKVG_CMD_SET_SOURCE, pat);
+    if (ctx->pushConsts.source.x != 0.0f || ctx->pushConsts.source.y != 0.0f) {
+        _emit_draw_cmd_undrawn_vertices(ctx);
+        ctx->pushConsts.source.x = 0.0f;
+        ctx->pushConsts.source.y = 0.0f;
+        ctx->pushCstDirty        = true;
+    }
+    if (pat == ctx->pattern) {
+        _update_cur_pattern(ctx, pat);
+        return;
+    }
     _update_cur_pattern(ctx, pat);
     vkvg_pattern_reference(pat);
 }
@@ -1719,8 +1749,17 @@ void vkvg_restore(VkvgContext ctx) {
     if (sav->pattern) {
         if (sav->pattern != ctx->pattern) {
             _update_cur_pattern(ctx, sav->pattern);
-        } else
+        } else {
             vkvg_pattern_destroy(ctx->pattern);
+            if (ctx->pattern->type == VKVG_PATTERN_TYPE_SURFACE) {
+                surface_pattern_t* sp = (surface_pattern_t*)ctx->pattern;
+                if (sp->samplerIsDirty)
+                    _surface_pattern_update_sampler(sp);
+                if (ctx->cmdStarted && sp->surf != ctx->pSurf &&
+                    sp->surf->img->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                    _flush_cmd_buff(ctx);
+            }
+        }
     } else {
         _update_cur_pattern(ctx, NULL);
     }

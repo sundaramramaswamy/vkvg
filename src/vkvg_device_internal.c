@@ -302,7 +302,7 @@ void _device_createDescriptorSetLayout(VkvgDevice dev) {
 #endif
     VK_CHECK_RESULT(vkCreateDescriptorSetLayout(dev->vkDev, &dsLayoutCreateInfo, NULL, &dev->dslFont));
 
-    dsLayoutBinding[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    dsLayoutBinding[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     VK_CHECK_RESULT(vkCreateDescriptorSetLayout(dev->vkDev, &dsLayoutCreateInfo, NULL, &dev->dslGrad));
 
     VkPushConstantRange pushConstantRange[] = {
@@ -322,7 +322,7 @@ void _device_allocalte_dummy_descriptors (VkvgDevice dev) {
     const VkDescriptorPoolSize descriptorPoolSize[] = {
                 {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1},
                 {VK_DESCRIPTOR_TYPE_SAMPLER, 1},
-                {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1}
+                {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}
     };
     VkDescriptorPoolCreateInfo descriptorPoolCreateInfo = {.sType   = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                                                            .maxSets = 2,

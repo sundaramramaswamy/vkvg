@@ -15,29 +15,16 @@ layout (set=0, binding = 0) uniform texture2DArray	fontMap;
 #endif
 layout (set=1, binding = 0) uniform texture2D		source;
 layout (set=1, binding = 1) uniform sampler			sourceSampler;
-#if defined(GL_EXT_scalar_block_layout) && defined(VKVG_ENABLE_VK_SCALAR_BLOCK_LAYOUT)
-    layout (scalar, set=2, binding = 0) uniform _uboGrad {
-		vec4	colors[16];
-		float	stops[16];
-		vec4    cp[2];
-		uint	count;
-	}uboGrad;
-    #define COLORSTOP(i) uboGrad.stops[i]
-#else
-    layout (set=2, binding = 0) uniform _uboGrad {
-		vec4	colors[16];
-		vec4	stops[16];
-		vec4    cp[2];
-		uint	count;
-	}uboGrad;
-    #define COLORSTOP(i) uboGrad.stops[i].r
-#endif
+layout (std430, set=2, binding = 0) readonly buffer _ssboGrad {
+	vec4 data[];
+} ssboGrad;
 
 layout (location = 0) centroid in vec3	inFontUV;	//if it is a text drawing, inFontUV.z hold fontMap layer
 layout (location = 1) in vec4			inSrc;		//source bounds or color depending on pattern type
 layout (location = 2) in flat int		inPatType;	//pattern type
 layout (location = 3) in flat float		inOpacity;
 layout (location = 4) in mat3x2			inMat;
+layout (location = 7) in flat uint		inGradOffset;
 
 layout (location = 0) out vec4 outFragColor;
 
@@ -51,81 +38,124 @@ layout (constant_id = 0) const int NUM_SAMPLES = 8;
 #define MESH			4
 #define RASTER_SOURCE	5
 
+#define EXTEND_NONE		0u
+#define EXTEND_REPEAT	1u
+#define EXTEND_REFLECT	2u
+#define EXTEND_PAD		3u
+
+vec2 map_to_brush(vec2 frag_xy)
+{
+	return vec2(
+		inMat[0][0] * frag_xy.x + inMat[1][0] * frag_xy.y + inMat[2][0],
+		inMat[0][1] * frag_xy.x + inMat[1][1] * frag_xy.y + inMat[2][1]
+	);
+}
+
+vec4 eval_gradient(uint base, uint count, uint extend, float t)
+{
+	if (count == 0u)
+		return vec4(0.0);
+	if (extend == EXTEND_NONE) {
+		if (t < 0.0 || t > 1.0)
+			return vec4(0.0);
+	} else if (extend == EXTEND_REPEAT) {
+		t = t - floor(t);
+	} else if (extend == EXTEND_REFLECT) {
+		float d = t - 2.0 * floor(t * 0.5);
+		t = (d <= 1.0) ? d : (2.0 - d);
+	} else {
+		t = clamp(t, 0.0, 1.0);
+	}
+
+	vec4 c0 = ssboGrad.data[base + 2u];
+	float s0 = ssboGrad.data[base + 3u].x;
+	if (t <= s0 || count == 1u)
+		return c0;
+
+	for (uint i = 0u; i + 1u < count; ++i) {
+		float b = ssboGrad.data[base + 2u + (i + 1u) * 2u + 1u].x;
+		if (t <= b) {
+			float a = ssboGrad.data[base + 2u + i * 2u + 1u].x;
+			vec4 ca = ssboGrad.data[base + 2u + i * 2u];
+			vec4 cb = ssboGrad.data[base + 2u + (i + 1u) * 2u];
+			float span = b - a;
+			float f = (span > 1e-7) ? ((t - a) / span) : 1.0;
+			return mix(ca, cb, f);
+		}
+	}
+	return ssboGrad.data[base + 2u + (count - 1u) * 2u];
+}
+
 void main()
 {
 	vec4 c = inSrc;
 	switch(inPatType){
-	case SURFACE:
-		vec2 p = (gl_FragCoord.xy - inSrc.xy);
-		vec2 uv = vec2(
-		    inMat[0][0] * p.x + inMat[1][0] * p.y + inMat[2][0],
-			inMat[0][1] * p.x + inMat[1][1] * p.y + inMat[2][1]
-		);
-		uv /= inSrc.zw;
+	case SURFACE: {
+		vec2 p = gl_FragCoord.xy - inSrc.xy;
+		vec2 uv = map_to_brush(p) / inSrc.zw;
 		c = texture(sampler2D(source, sourceSampler), uv);
 		break;
-	case LINEAR:
-		float dist = 1;
-		vec2 p0 = uboGrad.cp[0].xy / inSrc.zw;
-		vec2 p1 = uboGrad.cp[0].zw / inSrc.zw;
-		p = (gl_FragCoord.xy - inSrc.xy) / inSrc.zw;
-
-		float l = length (p1 - p0);
-		vec2 u = normalize (p1 - p0);
-
-		if (u.y == 0)
-			if (u.x < 0)
-				dist = -(p.x-p0.x) / l;
-			else
-				dist = (p.x-p0.x) / l;
-		else {
-			float m = -u.x / u.y;
-			float bb = p0.y - m * p0.x;
-			dist =((p.y - m * p.x - bb) / sqrt (1 + m * m)) / l;
-			if (u.y < 0)
-				dist = - dist;
+	}
+	case LINEAR: {
+		uint base = inGradOffset;
+		vec4 h0 = ssboGrad.data[base];
+		vec4 h1 = ssboGrad.data[base + 1u];
+		uint count = floatBitsToUint(h1.z);
+		uint extend = floatBitsToUint(h1.w);
+		vec2 p = map_to_brush(gl_FragCoord.xy);
+		vec2 p0 = h0.xy;
+		vec2 p1 = h0.zw;
+		vec2 d = p1 - p0;
+		float len2 = dot(d, d);
+		if (len2 <= 1e-12) {
+			c = (count > 0u) ? ssboGrad.data[base + 2u + (count - 1u) * 2u] : vec4(0.0);
+		} else {
+			float t = dot(p - p0, d) / len2;
+			c = eval_gradient(base, count, extend, t);
 		}
-
-		c = mix(uboGrad.colors[0], uboGrad.colors[1], smoothstep(COLORSTOP(0), COLORSTOP(1), dist));
-		for ( int i=1; i<uboGrad.count-1; ++i )
-			c = mix(c, uboGrad.colors[i+1], smoothstep(COLORSTOP(i), COLORSTOP(i+1), dist));
 		break;
-	case RADIAL:
-		p = (gl_FragCoord.xy - inSrc.xy) / inSrc.zw;
-
-		vec2 c0 = uboGrad.cp[0].xy / inSrc.zw;
-		vec2 c1 = uboGrad.cp[1].xy / inSrc.zw;
-		float r0 = uboGrad.cp[0].z / inSrc.z;
-		float r1 = uboGrad.cp[1].z / inSrc.z;
-
-		/// APPLY FOCUS MODIFIER
-		//project a point on the circle such that it passes through the focus and through the coord,
-		//and then get the distance of the focus from that point.
-		//that is the effective gradient length
-		float gradLength = 1.0;
-		vec2 diff =c0 - c1;
-		vec2 rayDir = normalize(p - c0);
-		float a = dot(rayDir, rayDir);
-		float b = 2.0 * dot(rayDir, diff);
-		float cc = dot(diff, diff) - r1 * r1;
-		float disc = b * b - 4.0 * a * cc;
-		if (disc >= 0.0)
-		{
-			float t = (-b + sqrt(abs(disc))) / (2.0 * a);
-			vec2 projection = c0 + rayDir * t;
-			gradLength = distance(projection, c0)-r0;
+	}
+	case RADIAL: {
+		uint base = inGradOffset;
+		vec4 h0 = ssboGrad.data[base];
+		vec4 h1 = ssboGrad.data[base + 1u];
+		uint count = floatBitsToUint(h1.z);
+		uint extend = floatBitsToUint(h1.w);
+		vec2 p = map_to_brush(gl_FragCoord.xy);
+		vec2 dp = p - h0.xy;
+		vec2 dc = h1.xy - h0.xy;
+		float r0 = h0.z;
+		float r1 = h0.w;
+		float dr = r1 - r0;
+		float A = dot(dc, dc) - dr * dr;
+		float halfB = -(dot(dp, dc) + r0 * dr);
+		float C = dot(dp, dp) - r0 * r0;
+		if (abs(A) <= 1e-7) {
+			if (abs(halfB) > 1e-7) {
+				float t = -C / (2.0 * halfB);
+				c = (r0 + t * dr >= -1e-6) ? eval_gradient(base, count, extend, t) : vec4(0.0);
+			} else {
+				c = vec4(0.0);
+			}
+		} else {
+			float disc = halfB * halfB - A * C;
+			if (disc < 0.0) {
+				c = vec4(0.0);
+			} else {
+				float s = sqrt(disc);
+				float tMax = (A > 0.0) ? (-halfB + s) / A : (-halfB - s) / A;
+				float tMin = (A > 0.0) ? (-halfB - s) / A : (-halfB + s) / A;
+				if (r0 + tMax * dr >= -1e-6) {
+					c = eval_gradient(base, count, extend, tMax);
+				} else if (r0 + tMin * dr >= -1e-6) {
+					c = eval_gradient(base, count, extend, tMin);
+				} else {
+					c = vec4(0.0);
+				}
+			}
 		}
-		else
-		{
-			//gradient is undefined for this coordinate
-		}
-
-		/// OUTPUT
-		float grad = (distance(p, c0)-r0) / gradLength ;
-		    c = mix (uboGrad.colors[0], uboGrad.colors[1], smoothstep(COLORSTOP(0),COLORSTOP(1), grad));
-		for (int i=2; i < uboGrad.count; i++ )
-			c = mix(c, uboGrad.colors[i], smoothstep(COLORSTOP(i-1),COLORSTOP(i), grad));
 		break;
+	}
 	}
 
 #ifndef VKVG_USE_SLUG

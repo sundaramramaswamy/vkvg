@@ -198,9 +198,10 @@ vkvg_status_t vkvg_pattern_edit_linear(VkvgPattern pat, float x0, float y0, floa
     if (pat->type != VKVG_PATTERN_TYPE_LINEAR)
         return VKVG_STATUS_PATTERN_TYPE_MISMATCH;
 
-
-    vkvg_gradient_t* grad = &((vkvg_gradient_pattern_t*)pat)->gradient;
-    grad->cp[0] = (vec4){{x0}, {y0}, {x1}, {y1}};
+    vkvg_gradient_pattern_t* gp   = (vkvg_gradient_pattern_t*)pat;
+    vkvg_gradient_t*         grad = &gp->gradient;
+    grad->cp[0]                   = (vec4){{x0}, {y0}, {x1}, {y1}};
+    gp->version++;
     return VKVG_STATUS_SUCCESS;
 }
 
@@ -211,25 +212,35 @@ vkvg_status_t vkvg_pattern_edit_radial(VkvgPattern pat, float cx0, float cy0, fl
     if (pat->type != VKVG_PATTERN_TYPE_RADIAL)
         return VKVG_STATUS_PATTERN_TYPE_MISMATCH;
 
-    vkvg_gradient_t* grad = &((vkvg_gradient_pattern_t*)pat)->gradient;
+    vkvg_gradient_pattern_t* gp   = (vkvg_gradient_pattern_t*)pat;
+    vkvg_gradient_t*         grad = &gp->gradient;
 
-    vec2 c0 = {cx0, cy0};
-    vec2 c1 = {cx1, cy1};
-
-    if (radius0 > radius1 - 1.0f)
-        radius0 = radius1 - 1.0f;
-    vec2  u = vec2_sub(c0, c1);
-    float l = vec2_length(u);
-    if (l + radius0 + 1.0f >= radius1) {
-        vec2 v = vec2_div_s(u, l);
-        c0     = vec2_add(c1, vec2_mult_s(v, radius1 - radius0 - 1.0f));
-    }
-
-    grad->cp[0] = (vec4){{c0.x}, {c0.y}, {radius0}, {0}};
-    grad->cp[1] = (vec4){{c1.x}, {c1.y}, {radius1}, {0}};
+    grad->cp[0] = (vec4){{cx0}, {cy0}, {radius0}, {0}};
+    grad->cp[1] = (vec4){{cx1}, {cy1}, {radius1}, {0}};
+    gp->version++;
 
     LOG(VKVG_LOG_INFO, "vkvg_pattern_edit_radial: %p status: %d\n", pat, pat->status);
 
+    return VKVG_STATUS_SUCCESS;
+}
+static vkvg_status_t _gradient_append_stop(vkvg_gradient_pattern_t* gp, float offset, vkvg_color_t c) {
+    vkvg_gradient_t* grad = &gp->gradient;
+    if (grad->count >= grad->capacity) {
+        uint32_t      newCap    = grad->capacity ? grad->capacity * 2u : 16u;
+        vkvg_color_t* newColors = (vkvg_color_t*)realloc(grad->colors, (size_t)newCap * sizeof(vkvg_color_t));
+        if (!newColors)
+            return VKVG_STATUS_NO_MEMORY;
+        grad->colors = newColors;
+        float* newStops = (float*)realloc(grad->stops, (size_t)newCap * sizeof(float));
+        if (!newStops)
+            return VKVG_STATUS_NO_MEMORY;
+        grad->stops    = newStops;
+        grad->capacity = newCap;
+    }
+    grad->colors[grad->count] = c;
+    grad->stops[grad->count]  = offset;
+    grad->count++;
+    gp->version++;
     return VKVG_STATUS_SUCCESS;
 }
 vkvg_status_t vkvg_pattern_add_color_stop(VkvgPattern pat, float offset, float r, float g, float b, float a) {
@@ -238,20 +249,21 @@ vkvg_status_t vkvg_pattern_add_color_stop(VkvgPattern pat, float offset, float r
     if (pat->type == VKVG_PATTERN_TYPE_SURFACE || pat->type == VKVG_PATTERN_TYPE_SOLID)
         return VKVG_STATUS_PATTERN_TYPE_MISMATCH;
 
-    vkvg_gradient_t* grad = &((vkvg_gradient_pattern_t*)pat)->gradient;
 #ifdef VKVG_PREMULT_ALPHA
     vkvg_color_t c = {a * r, a * g, a * b, a};
 #else
     vkvg_color_t c = {r, g, b, a};
 #endif
-    grad->colors[grad->count] = c;
-#ifdef VKVG_ENABLE_VK_SCALAR_BLOCK_LAYOUT
-    grad->stops[grad->count] = offset;
-#else
-    grad->stops[grad->count].r = offset;
-#endif
-    grad->count++;
-    return VKVG_STATUS_SUCCESS;
+    return _gradient_append_stop((vkvg_gradient_pattern_t*)pat, offset, c);
+}
+vkvg_status_t vkvg_pattern_add_color_stop_premult(VkvgPattern pat, float offset, float r, float g, float b, float a) {
+    if (vkvg_pattern_status(pat))
+        return vkvg_pattern_status(pat);
+    if (pat->type == VKVG_PATTERN_TYPE_SURFACE || pat->type == VKVG_PATTERN_TYPE_SOLID)
+        return VKVG_STATUS_PATTERN_TYPE_MISMATCH;
+
+    vkvg_color_t c = {r, g, b, a};
+    return _gradient_append_stop((vkvg_gradient_pattern_t*)pat, offset, c);
 }
 void vkvg_pattern_set_extend(VkvgPattern pat, vkvg_extend_t extend) {
     if (vkvg_pattern_status(pat) || pat->extend == extend)
@@ -259,6 +271,8 @@ void vkvg_pattern_set_extend(VkvgPattern pat, vkvg_extend_t extend) {
     pat->extend = extend;
     if (pat->type == VKVG_PATTERN_TYPE_SURFACE)
         ((surface_pattern_t*)pat)->samplerIsDirty = true;
+    else if (pat->type == VKVG_PATTERN_TYPE_LINEAR || pat->type == VKVG_PATTERN_TYPE_RADIAL)
+        ((vkvg_gradient_pattern_t*)pat)->version++;
 }
 void vkvg_pattern_set_filter(VkvgPattern pat, vkvg_filter_t filter) {
     if (vkvg_pattern_status(pat) || pat->filter == filter)
@@ -301,11 +315,7 @@ vkvg_status_t vkvg_pattern_get_color_stop_rgba(VkvgPattern pat, uint32_t index, 
     vkvg_gradient_t* grad = &((vkvg_gradient_pattern_t*)pat)->gradient;
     if (index >= grad->count)
         return VKVG_STATUS_INVALID_INDEX;
-#ifdef VKVG_ENABLE_VK_SCALAR_BLOCK_LAYOUT
-    *offset = grad->stops[index];
-#else
-    *offset = grad->stops[index].r;
-#endif
+    *offset        = grad->stops[index];
     vkvg_color_t c = grad->colors[index];
     *r             = c.r;
     *g             = c.g;
@@ -342,6 +352,10 @@ void vkvg_pattern_destroy(VkvgPattern pat) {
         vkDestroyDescriptorPool(sp->surf->dev->vkDev, sp->descPool, NULL);
         vkDestroySampler(sp->surf->dev->vkDev, sp->sampler, NULL);
         vkvg_surface_destroy(sp->surf);
+    } else if (pat->type == VKVG_PATTERN_TYPE_LINEAR || pat->type == VKVG_PATTERN_TYPE_RADIAL) {
+        vkvg_gradient_pattern_t* gp = (vkvg_gradient_pattern_t*)pat;
+        free(gp->gradient.colors);
+        free(gp->gradient.stops);
     }
 
     free(pat);

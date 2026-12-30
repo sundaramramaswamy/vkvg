@@ -194,6 +194,74 @@ VkvgSurface vkvg_surface_create_from_bitmap(VkvgDevice dev, unsigned char* img, 
     surf->status = VKVG_STATUS_SUCCESS;
     return surf;
 }
+VkvgSurface vkvg_surface_create_from_fp16(VkvgDevice dev, const uint16_t* pixels, uint32_t width,
+                                          uint32_t height, uint32_t stride) {
+    VkvgSurface surf = _create_surface(dev, VK_FORMAT_R16G16B16A16_SFLOAT, VK_SAMPLE_COUNT_1_BIT);
+    if (surf->status)
+        return surf;
+    if (!pixels || width == 0 || height == 0) {
+        surf->status = VKVG_STATUS_INVALID_IMAGE;
+        return surf;
+    }
+
+    const size_t minStride = (size_t)width * 8u;
+    if ((size_t)width > SIZE_MAX / 8u || (size_t)height > SIZE_MAX / minStride) {
+        surf->status = VKVG_STATUS_INVALID_IMAGE;
+        return surf;
+    }
+    const size_t srcStride = (stride == 0) ? minStride : (size_t)stride;
+    if (srcStride < minStride) {
+        surf->status = VKVG_STATUS_INVALID_IMAGE;
+        return surf;
+    }
+
+    surf->width  = width;
+    surf->height = height;
+    _create_surface_main_image(surf);
+
+    const size_t imgSize = (size_t)height * minStride;
+    vkh_buffer_t buff    = {0};
+    vkh_buffer_init(dev->vkhDev, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VKH_MEMORY_USAGE_CPU_TO_GPU, imgSize, &buff, true);
+
+    uint8_t*       dst = (uint8_t*)vkh_buffer_get_mapped_pointer(&buff);
+    const uint8_t* src = (const uint8_t*)pixels;
+    if (srcStride == minStride) {
+        memcpy(dst, src, imgSize);
+    } else {
+        for (uint32_t y = 0; y < height; ++y) {
+            memcpy(dst + (size_t)y * minStride, src + (size_t)y * srcStride, minStride);
+        }
+    }
+
+    LOCK_SURFACE(surf)
+    VkCommandBuffer cmd = surf->cmd;
+    vkh_cmd_begin(cmd, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+    vkh_image_set_layout(cmd, surf->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT);
+
+    VkBufferImageCopy region = {
+        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .imageExtent      = {surf->width, surf->height, 1},
+    };
+    vkCmdCopyBufferToImage(cmd, buff.buffer, vkh_image_get_vkimage(surf->img), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                           &region);
+
+    vkh_image_set_layout(cmd, surf->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    vkh_cmd_end(cmd);
+
+    _surface_submit_cmd(surf);
+    UNLOCK_SURFACE(surf)
+
+    vkh_buffer_reset(&buff);
+
+    surf->newSurf = false;
+    surf->status  = VKVG_STATUS_SUCCESS;
+    return surf;
+}
+
 VkvgSurface vkvg_surface_create_from_image(VkvgDevice dev, const char* filePath) {
     int            w = 0, h = 0, channels = 0;
     unsigned char* img = stbi_load(filePath, &w, &h, &channels, 4); // force 4 components per pixel
@@ -228,17 +296,15 @@ void vkvg_surface_destroy(VkvgSurface surf) {
 
     _destroy_surface_class (surf->surfClass);
 
-    vkDestroyDescriptorPool(dev->vkDev, surf->descPool, NULL);
-
     vkDestroyCommandPool(dev->vkDev, surf->cmdPool, NULL);
-    vkDestroyFramebuffer(dev->vkDev, surf->fb, NULL);
+    if (surf->fb != VK_NULL_HANDLE)
+        vkDestroyFramebuffer(dev->vkDev, surf->fb, NULL);
 
-    if (!surf->img->imported || surf->ownsImgWrapper)
+    if (surf->img && (!surf->img->imported || surf->ownsImgWrapper))
         vkh_image_destroy(surf->img);
 
     vkh_image_destroy(surf->imgMS);
     vkh_image_destroy(surf->stencil);
-    vkh_buffer_reset(&surf->uboGrad);
 
     if (surf->dev->threadAware)
         mtx_destroy(&surf->mutex);

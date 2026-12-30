@@ -27,19 +27,16 @@ typedef struct _surface_pattern_t {
 } surface_pattern_t;
 
 typedef struct _vkvg_gradient_t {
-    vkvg_color_t colors[16];
-#ifdef VKVG_ENABLE_VK_SCALAR_BLOCK_LAYOUT
-    float stops[16];
-#else
-    vec4 stops[16];
-#endif
-    vec4     cp[2];
-    uint32_t count;
+    vkvg_color_t* colors;
+    float*        stops;
+    vec4          cp[2];
+    uint32_t      count;
+    uint32_t      capacity;
 } vkvg_gradient_t;
 
 typedef struct _vkvg_gradient_pattern_t {
     vkvg_pattern_t      base;
-    uint32_t            offset; //descriptor offset for dyn uniform
+    uint32_t            version;
     vkvg_gradient_t     gradient;
 } vkvg_gradient_pattern_t;
 

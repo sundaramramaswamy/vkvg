@@ -33,6 +33,7 @@ layout (location = 1) out vec4	outSrc;
 layout (location = 2) out flat int outPatType;
 layout (location = 3) out flat float outOpacity;
 layout (location = 4) out mat3x2 outMat;
+layout (location = 7) out flat uint outGradOffset;
 /*out gl_PerVertex
 {
 	vec4 gl_Position;
@@ -45,6 +46,9 @@ layout(push_constant) uniform PushConsts {
 	float	opacity;
 	mat3x2	mat;
 	mat3x2	matInv;
+	mat3x2	patMat;
+	uint	gradOffset;
+	uint	_pad;
 } pc;
 
 #define FULLSCREEN_BIT	0x10000000
@@ -59,7 +63,8 @@ layout(push_constant) uniform PushConsts {
 void main()
 {
 	outPatType	= pc.fullScreenQuad_srcType & SRCTYPE_MASK;
-	outMat		= pc.matInv;
+	outMat		= pc.patMat;
+	outGradOffset	= pc.gradOffset;
 	outSrc		= outPatType == SOLID ? inColor : pc.source;
 	outOpacity	= pc.opacity;
 

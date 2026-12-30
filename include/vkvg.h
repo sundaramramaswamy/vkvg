@@ -811,6 +811,17 @@ vkvg_public VkvgSurface vkvg_surface_create_for_vk_image(VkvgDevice dev, VkImage
 vkvg_public VkvgSurface vkvg_surface_create_from_bitmap(VkvgDevice dev, unsigned char* img, uint32_t width,
                                                         uint32_t height);
 /**
+ * @brief Create a sampling-only surface from premultiplied linear FP16 RGBA pixels.
+ * @param dev The vkvg device used for creating the surface.
+ * @param pixels Pointer to RGBA16F pixel data (4 uint16_t values per pixel).
+ * @param width Width in pixels.
+ * @param height Height in pixels.
+ * @param stride Byte stride between rows (0 uses tightly packed width * 8).
+ * @return A new surface ready for pattern sampling, or an error surface on failure.
+ */
+vkvg_public VkvgSurface vkvg_surface_create_from_fp16(VkvgDevice dev, const uint16_t* pixels, uint32_t width,
+                                                      uint32_t height, uint32_t stride);
+/**
  * @brief Get the current status of the surface.
  *
  * Query current status of surface. See @ref vkvg_status_t for more informations.
@@ -2103,6 +2114,11 @@ vkvg_public void vkvg_pattern_destroy(VkvgPattern pat);
  */
 vkvg_public vkvg_status_t vkvg_pattern_add_color_stop(VkvgPattern pat, float offset, float r, float g, float b,
                                                       float a);
+/**
+ * @brief Add a premultiplied color stop to a gradient pattern without re-multiplying RGB by alpha.
+ */
+vkvg_public vkvg_status_t vkvg_pattern_add_color_stop_premult(VkvgPattern pat, float offset, float r, float g, float b,
+                                                              float a);
 /**
  * @brief control the extend of the pattern
  *

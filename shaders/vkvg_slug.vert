@@ -20,6 +20,9 @@ layout(push_constant) uniform PushConsts {
     float  opacity;
     mat3x2 mat;
     mat3x2 matInv;
+    mat3x2 patMat;
+    uint   gradOffset;
+    uint   _pad;
 } pc;
 
 void main()

@@ -231,6 +231,123 @@ float _get_arc_step(VkvgContext ctx, float radius) {
         return fminf(M_PIF / 3.f, M_PIF / r);
     return fminf(M_PIF / 3.f, M_PIF / (r * 0.4f));
 }
+void _create_gradient_buff(VkvgContext ctx) {
+    VkvgDevice dev     = ctx->dev;
+    ctx->sizeGradCache = VKVG_GRAD_INIT_WORDS;
+    ctx->sizeGradBuf   = VKVG_GRAD_INIT_WORDS;
+    ctx->gradCache     = (vec4*)malloc((size_t)ctx->sizeGradCache * sizeof(vec4));
+    vkh_buffer_init(dev->vkhDev, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VKH_MEMORY_USAGE_CPU_TO_GPU,
+                    (VkDeviceSize)ctx->sizeGradBuf * sizeof(vec4), &ctx->gradBuffer, true);
+
+    const VkDescriptorPoolSize descriptorPoolSize = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+    VkDescriptorPoolCreateInfo poolCI = {
+        .sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets       = 1,
+        .flags         = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+        .poolSizeCount = 1,
+        .pPoolSizes    = &descriptorPoolSize,
+    };
+    VK_CHECK_RESULT(vkCreateDescriptorPool(dev->vkDev, &poolCI, NULL, &ctx->descPool));
+
+    VkDescriptorSetAllocateInfo allocInfo = {
+        .sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool     = ctx->descPool,
+        .descriptorSetCount = 1,
+        .pSetLayouts        = &dev->dslGrad,
+    };
+    VK_CHECK_RESULT(vkAllocateDescriptorSets(dev->vkDev, &allocInfo, &ctx->dsGrad));
+    _context_update_grad_desc_set(ctx);
+}
+void _context_update_grad_desc_set(VkvgContext ctx) {
+    VkDescriptorBufferInfo dbi   = {ctx->gradBuffer.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet   write = {
+        .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet          = ctx->dsGrad,
+        .dstBinding      = 0,
+        .descriptorCount = 1,
+        .descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .pBufferInfo     = &dbi,
+    };
+    vkUpdateDescriptorSets(ctx->dev->vkDev, 1, &write, 0, NULL);
+}
+static void _resize_grad_buf(VkvgContext ctx, uint32_t newWords) {
+    if (!_wait_ctx_flush_end(ctx))
+        return;
+    ctx->sizeGradBuf = newWords;
+    vkh_buffer_resize(&ctx->gradBuffer, (VkDeviceSize)ctx->sizeGradBuf * sizeof(vec4), true);
+    _context_update_grad_desc_set(ctx);
+}
+static void _ensure_grad_cache_size(VkvgContext ctx, uint32_t addedWords) {
+    if (ctx->gradWordCount + addedWords <= ctx->sizeGradCache)
+        return;
+    uint32_t newSize = ctx->sizeGradCache ? ctx->sizeGradCache : VKVG_GRAD_INIT_WORDS;
+    while (newSize < ctx->gradWordCount + addedWords)
+        newSize *= 2u;
+    vec4* tmp = (vec4*)realloc(ctx->gradCache, (size_t)newSize * sizeof(vec4));
+    if (!tmp) {
+        ctx->status = VKVG_STATUS_NO_MEMORY;
+        return;
+    }
+    ctx->gradCache     = tmp;
+    ctx->sizeGradCache = newSize;
+}
+void _ensure_grad_uploaded(VkvgContext ctx) {
+    const uint32_t patType = ctx->pushConsts.fsq_patternType & SRCTYPE_MASK;
+    if (patType != VKVG_PATTERN_TYPE_LINEAR && patType != VKVG_PATTERN_TYPE_RADIAL)
+        return;
+    if (!ctx->pattern || (ctx->pattern->type != VKVG_PATTERN_TYPE_LINEAR && ctx->pattern->type != VKVG_PATTERN_TYPE_RADIAL))
+        return;
+
+    vkvg_gradient_pattern_t* gradPat = (vkvg_gradient_pattern_t*)ctx->pattern;
+    vkvg_gradient_t*         grad    = &gradPat->gradient;
+    if (grad->count == 0) {
+        ctx->status = VKVG_STATUS_PATTERN_INVALID_GRADIENT;
+        return;
+    }
+
+    if (ctx->lastGradPattern == ctx->pattern && ctx->lastGradVersion == gradPat->version) {
+        if (ctx->pushConsts.gradOffset != ctx->lastGradOffset) {
+            ctx->pushConsts.gradOffset = ctx->lastGradOffset;
+            ctx->pushCstDirty          = true;
+        }
+        return;
+    }
+
+    const uint32_t wordsNeeded = 2u + grad->count * 2u;
+    _ensure_grad_cache_size(ctx, wordsNeeded);
+    if (ctx->status)
+        return;
+
+    const uint32_t base   = ctx->gradWordCount;
+    vec4*          out    = &ctx->gradCache[base];
+    out[0]                = grad->cp[0];
+    if (ctx->pattern->type == VKVG_PATTERN_TYPE_RADIAL)
+        out[0].w = grad->cp[1].z;
+    out[1]                = (vec4){{grad->cp[1].x}, {grad->cp[1].y}, {0.0f}, {0.0f}};
+    const uint32_t extend = (uint32_t)ctx->pattern->extend;
+    memcpy(&out[1].z, &grad->count, sizeof(uint32_t));
+    memcpy(&out[1].w, &extend, sizeof(uint32_t));
+    for (uint32_t i = 0; i < grad->count; ++i) {
+        const vkvg_color_t c   = grad->colors[i];
+        out[2u + i * 2u]       = (vec4){{c.r}, {c.g}, {c.b}, {c.a}};
+        out[2u + i * 2u + 1u]  = (vec4){{grad->stops[i]}, {0.0f}, {0.0f}, {0.0f}};
+    }
+
+    ctx->gradWordCount        += wordsNeeded;
+    ctx->pushConsts.gradOffset = base;
+    ctx->lastGradPattern       = ctx->pattern;
+    ctx->lastGradVersion       = gradPat->version;
+    ctx->lastGradOffset        = base;
+    ctx->pushCstDirty          = true;
+}
+void _check_grad_size(VkvgContext ctx) {
+    if (ctx->gradWordCount > ctx->sizeGradBuf) {
+        if (ctx->cmdStarted)
+            _flush_cmd_until_vx_base(ctx);
+        if (ctx->gradWordCount > ctx->sizeGradBuf)
+            _resize_grad_buf(ctx, ctx->sizeGradCache);
+    }
+}
 void _create_vertices_buff(VkvgContext ctx) {
     vkh_buffer_init(ctx->dev->vkhDev, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VKH_MEMORY_USAGE_CPU_TO_GPU,
                     ctx->sizeVBO * sizeof(Vertex), &ctx->vertices, true);
@@ -547,7 +664,6 @@ bool _wait_and_submit_cmd(VkvgContext ctx) {
 
     ResetCommandBuffer(ctx->cmd, 0);
     ctx->cmdStarted = false;
-    ctx->pSurf->gradCount = 0;
     return true;
 }
 /*void _explicit_ms_resolve (VkvgContext ctx){//should init cmd before calling this (unused, using automatic resolve by
@@ -612,6 +728,22 @@ void _flush_vertices_caches_until_vertex_base(VkvgContext ctx) {
     ctx->slugCurVertOffset = 0;
     ctx->slugCurIndStart   = 0;
 #endif
+
+    if (ctx->curGradWordOffset > 0)
+        memcpy(vkh_buffer_get_mapped_pointer(&ctx->gradBuffer), ctx->gradCache,
+               (size_t)ctx->curGradWordOffset * sizeof(vec4));
+    ctx->gradWordCount -= ctx->curGradWordOffset;
+    if (ctx->gradWordCount > 0)
+        memmove(ctx->gradCache, &ctx->gradCache[ctx->curGradWordOffset],
+                (size_t)ctx->gradWordCount * sizeof(vec4));
+    const uint32_t patType = ctx->pushConsts.fsq_patternType & SRCTYPE_MASK;
+    if (patType == VKVG_PATTERN_TYPE_LINEAR || patType == VKVG_PATTERN_TYPE_RADIAL) {
+        ctx->pushConsts.gradOffset =
+            (ctx->pushConsts.gradOffset >= ctx->curGradWordOffset) ? (ctx->pushConsts.gradOffset - ctx->curGradWordOffset) : 0u;
+        ctx->pushCstDirty = true;
+    }
+    ctx->curGradWordOffset = 0u;
+    ctx->lastGradPattern   = NULL;
 }
 // copy vertex and index caches to the vbo and ibo vkbuffers used by gpu for drawing
 // current running cmd has to be completed to free usage of those
@@ -634,6 +766,12 @@ void _flush_vertices_caches(VkvgContext ctx) {
 
     ctx->slugVertCount = ctx->slugIndCount = ctx->slugCurIndStart = ctx->slugCurVertOffset = 0;
 #endif
+
+    if (ctx->gradWordCount > 0)
+        memcpy(vkh_buffer_get_mapped_pointer(&ctx->gradBuffer), ctx->gradCache,
+               (size_t)ctx->gradWordCount * sizeof(vec4));
+    ctx->gradWordCount = ctx->curGradWordOffset = 0u;
+    ctx->lastGradPattern                        = NULL;
 }
 // this func expect cmdStarted to be true
 void _end_render_pass(VkvgContext ctx) {
@@ -646,8 +784,8 @@ void _end_render_pass(VkvgContext ctx) {
 }
 
 void _check_vao_size(VkvgContext ctx) {
-    if (ctx->vertCount > ctx->sizeVBO || ctx->indCount > ctx->sizeIBO) {
-        // vbo or ibo buffers too small
+    if (ctx->vertCount > ctx->sizeVBO || ctx->indCount > ctx->sizeIBO || ctx->gradWordCount > ctx->sizeGradBuf) {
+        // vbo, ibo, or gradient SSBO too small
         if (ctx->cmdStarted)
             // if cmd is started buffers, are already bound, so no resize is possible
             // instead we flush, and clear vbo and ibo caches
@@ -656,12 +794,15 @@ void _check_vao_size(VkvgContext ctx) {
             _resize_vbo(ctx, ctx->sizeVertices);
         if (ctx->indCount > ctx->sizeIBO)
             _resize_ibo(ctx, ctx->sizeIndices);
+        if (ctx->gradWordCount > ctx->sizeGradBuf)
+            _resize_grad_buf(ctx, ctx->sizeGradCache);
     }
 }
 
 // stroke and non-zero draw call for solid color flush
 void _emit_draw_cmd_undrawn_vertices(VkvgContext ctx) {
     if (ctx->indCount > ctx->curIndStart) {
+        _ensure_grad_uploaded(ctx);
         _check_vao_size(ctx);
 
         _ensure_renderpass_is_started(ctx);
@@ -690,8 +831,9 @@ void _emit_draw_cmd_undrawn_vertices(VkvgContext ctx) {
             ctx->vertCount - ctx->curVertOffset, ctx->indCount - ctx->curIndStart, ctx->curVertOffset, ctx->curIndStart,
             ctx->indCount);
 
-        ctx->curIndStart   = ctx->indCount;
-        ctx->curVertOffset = ctx->vertCount;
+        ctx->curIndStart       = ctx->indCount;
+        ctx->curVertOffset     = ctx->vertCount;
+        ctx->curGradWordOffset = ctx->gradWordCount;
     }
 #ifdef VKVG_USE_SLUG
     if (ctx->slugIndCount > ctx->slugCurIndStart) {
@@ -715,7 +857,7 @@ void _emit_draw_cmd_undrawn_vertices(VkvgContext ctx) {
 // preflush vertices with drawcommand already emited
 void _flush_cmd_until_vx_base(VkvgContext ctx) {
     _end_render_pass(ctx);
-    if (ctx->curVertOffset > 0
+    if (ctx->curVertOffset > 0 || ctx->curGradWordOffset > 0
 #ifdef VKVG_USE_SLUG
         || ctx->slugCurVertOffset > 0
 #endif
@@ -845,13 +987,25 @@ void _start_cmd_for_render_pass2(VkvgContext ctx, bool bindPL) {
                                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
 
-        vkh_image_set_layout(ctx->cmd, ctx->pSurf->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        vkh_image_set_layout(ctx->cmd, ctx->pSurf->img, VK_IMAGE_ASPECT_COLOR_BIT, ctx->pSurf->img->layout,
+                             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
         if (vkh_image_get_layout(ctx->pSurf->stencil) != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
             vkh_image_set_layout(ctx->cmd, ctx->pSurf->stencil, ctx->dev->stencilAspectFlag,
                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+    }
+
+    if (ctx->pattern && ctx->pattern->type == VKVG_PATTERN_TYPE_SURFACE) {
+        surface_pattern_t* sp = (surface_pattern_t*)ctx->pattern;
+        if (sp->surf != ctx->pSurf && sp->surf->img->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            vkh_image_set_layout(ctx->cmd, sp->surf->img, VK_IMAGE_ASPECT_COLOR_BIT, sp->surf->img->layout,
+                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        }
     }
 
 #if defined(DEBUG) && defined(VKVG_DBG_UTILS)
@@ -869,19 +1023,12 @@ void _start_cmd_for_render_pass2(VkvgContext ctx, bool bindPL) {
 
     _update_push_constants(ctx);
 
-    VkDescriptorSet dss[] = {ctx->dev->fontCache->dsFont, ctx->dev->dummySrcSet, ctx->dev->dummyGradSet};
-    uint32_t offset = 0;
-    if (ctx->pattern) {
-        if (ctx->pattern->type == VKVG_PATTERN_TYPE_SURFACE) {
-            surface_pattern_t* sp = (surface_pattern_t*)ctx->pattern;
-            dss[1] = sp->dsSource;
-        } else {
-            vkvg_gradient_pattern_t* gradPat = (vkvg_gradient_pattern_t*)ctx->pattern;
-            offset = gradPat->offset;
-            dss[2] = ctx->pSurf->dsGradient;
-        }
+    VkDescriptorSet dss[] = {ctx->dev->fontCache->dsFont, ctx->dev->dummySrcSet, ctx->dsGrad};
+    if (ctx->pattern && ctx->pattern->type == VKVG_PATTERN_TYPE_SURFACE) {
+        surface_pattern_t* sp = (surface_pattern_t*)ctx->pattern;
+        dss[1] = sp->dsSource;
     }
-    CmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->dev->pipelineLayout, 0, 3, dss, 1, &offset);
+    CmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->dev->pipelineLayout, 0, 3, dss, 0, NULL);
 
 #ifdef VKVG_USE_SLUG
     ctx->mainBuffersBound = true;
@@ -899,11 +1046,19 @@ void _start_cmd_for_render_pass2(VkvgContext ctx, bool bindPL) {
 void _start_cmd_for_render_pass(VkvgContext ctx) {
     _start_cmd_for_render_pass2(ctx, true);
 }
+static void _update_pat_mat(VkvgContext ctx) {
+    if (ctx->pattern && ctx->pattern->hasMatrix)
+        vkvg_matrix_multiply(&ctx->pushConsts.patMat, &ctx->pushConsts.matInv, &ctx->pattern->matrix);
+    else
+        ctx->pushConsts.patMat = ctx->pushConsts.matInv;
+}
+
 // compute inverse mat used in shader when context matrix has changed
 // then trigger push constants command
 void _set_mat_inv_and_dirty_state(VkvgContext ctx) {
     ctx->pushConsts.matInv = ctx->pushConsts.mat;
     vkvg_matrix_invert(&ctx->pushConsts.matInv);
+    _update_pat_mat(ctx);
     ctx->pushCstDirty = true;
 }
 /*void _set_mat_inv_and_push_cmd(VkvgContext ctx) {
@@ -926,33 +1081,41 @@ void _update_cur_pattern(VkvgContext ctx, VkvgPattern pat) {
     } else if (pat->status) {
         LOGE("Error: Update pattern fails, pattern status: %d\n", pat->status);
         return;
-    } else
+    } else {
         newPatternType = pat->type;
+        if (newPatternType == VKVG_PATTERN_TYPE_LINEAR || newPatternType == VKVG_PATTERN_TYPE_RADIAL) {
+            const vkvg_gradient_t* grad = &((const vkvg_gradient_pattern_t*)pat)->gradient;
+            if (grad->count == 0) {
+                ctx->status = VKVG_STATUS_PATTERN_INVALID_GRADIENT;
+                return;
+            }
+        }
+    }
 
     _emit_draw_cmd_undrawn_vertices(ctx);
 
     if (lastPat) {
-        if (lastPat == pat)
+        if (lastPat == pat) {
+            _update_pat_mat(ctx);
+            ctx->pushCstDirty = true;
+            if (pat->type == VKVG_PATTERN_TYPE_SURFACE) {
+                surface_pattern_t* sp = (surface_pattern_t*)pat;
+                if (sp->samplerIsDirty)
+                    _surface_pattern_update_sampler(sp);
+                if (ctx->cmdStarted && sp->surf != ctx->pSurf &&
+                    sp->surf->img->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                    _flush_cmd_buff(ctx);
+            }
             return;
+        }
         if (ctx->cmdStarted) {
-            switch (lastPat->type) {
-            case VKVG_PATTERN_TYPE_SURFACE:
+            if (lastPat->type == VKVG_PATTERN_TYPE_SURFACE) {
                 //if lastpat has only one ref, descriptorSet would be destroyed, so flush context
                 if (vkvg_pattern_get_reference_count(lastPat) == 1)
                     vkvg_flush(ctx);
                 else if (newPatternType != VKVG_PATTERN_TYPE_SURFACE)
                     CmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                       ctx->dev->pipelineLayout, 1, 1, &ctx->dev->dummySrcSet, 0, NULL);
-                break;
-            case VKVG_PATTERN_TYPE_LINEAR:
-            case VKVG_PATTERN_TYPE_RADIAL:
-                if (newPatternType != VKVG_PATTERN_TYPE_LINEAR &&
-                    newPatternType != VKVG_PATTERN_TYPE_RADIAL) {
-                    uint32_t offset = 0;
-                    CmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                      ctx->dev->pipelineLayout, 2, 1, &ctx->dev->dummyGradSet, 1, &offset);
-                }
-                break;
             }
         }
     }
@@ -960,85 +1123,30 @@ void _update_cur_pattern(VkvgContext ctx, VkvgPattern pat) {
     ctx->pattern = pat;
 
     switch (newPatternType) {
-    case VKVG_PATTERN_TYPE_SOLID: {
+    case VKVG_PATTERN_TYPE_SOLID:
         break;
-    }
     case VKVG_PATTERN_TYPE_SURFACE: {
         surface_pattern_t* sp = (surface_pattern_t*)pat;
-        ctx->pushConsts.source.width = (float)sp->surf->width;
+        ctx->pushConsts.source.width  = (float)sp->surf->width;
         ctx->pushConsts.source.height = (float)sp->surf->height;
 
-        vkvg_matrix_t mat;
-        if (pat->hasMatrix) {
-            vkvg_pattern_get_matrix(pat, &mat);
-            // if (vkvg_matrix_invert(&mat) != VKVG_STATUS_SUCCESS)
-            //     mat = VKVG_IDENTITY_MATRIX;
-            // vkvg_matrix_transform_point(&mat, &ctx->pushConsts.source.x, &ctx->pushConsts.source.y);
-            // vkvg_matrix_transform_distance(&mat, &ctx->pushConsts.source.width, &ctx->pushConsts.source.height);
-            vkvg_matrix_multiply(&ctx->pushConsts.matInv, &ctx->pushConsts.matInv, &mat);
-        }
         if (sp->samplerIsDirty)
             _surface_pattern_update_sampler(sp);
 
-        if (ctx->cmdStarted)
-            CmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->dev->pipelineLayout,
-                              1, 1, &sp->dsSource, 0, NULL);
+        if (ctx->cmdStarted) {
+            if (sp->surf != ctx->pSurf && sp->surf->img->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                _flush_cmd_buff(ctx);
+            if (ctx->cmdStarted)
+                CmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->dev->pipelineLayout,
+                                      1, 1, &sp->dsSource, 0, NULL);
+        }
         break;
     }
     case VKVG_PATTERN_TYPE_LINEAR:
     case VKVG_PATTERN_TYPE_RADIAL:
-        if (ctx->pSurf->gradCount >= MAX_GRAD) {
-            _flush_cmd_buff(ctx);
-            if (!_wait_ctx_flush_end(ctx))
-                return;
-        }
-        ctx->pushConsts.source.width = (float)ctx->pSurf->width;
-        ctx->pushConsts.source.height = (float)ctx->pSurf->height;
-
-        // transform control point with current ctx matrix
-        vkvg_gradient_pattern_t* gradPat = (vkvg_gradient_pattern_t*)pat;
-        vkvg_gradient_t* grad = &(gradPat->gradient);
-
-        if (grad->count < 2) {
-            ctx->status = VKVG_STATUS_PATTERN_INVALID_GRADIENT;
-            return;
-        }
-
-        vkvg_matrix_t mat;
-        if (pat->hasMatrix) {
-            vkvg_pattern_get_matrix(pat, &mat);
-            vkvg_matrix_transform_point(&mat, &grad->cp[0].x, &grad->cp[0].y);
-        }
-
-        vkvg_matrix_transform_point(&ctx->pushConsts.mat, &grad->cp[0].x, &grad->cp[0].y);
-        if (pat->type == VKVG_PATTERN_TYPE_LINEAR) {
-            if (pat->hasMatrix)
-                vkvg_matrix_transform_point(&mat, &grad->cp[0].z, &grad->cp[0].w);
-            vkvg_matrix_transform_point(&ctx->pushConsts.mat, &grad->cp[0].z, &grad->cp[0].w);
-        } else {
-            if (pat->hasMatrix)
-                vkvg_matrix_transform_point(&mat, &grad->cp[1].x, &grad->cp[1].y);
-            vkvg_matrix_transform_point(&ctx->pushConsts.mat, &grad->cp[1].x, &grad->cp[1].y);
-
-            // radii
-            if (pat->hasMatrix) {
-                vkvg_matrix_transform_distance(&mat, &grad->cp[0].z, &grad->cp[0].w);
-                vkvg_matrix_transform_distance(&mat, &grad->cp[1].z, &grad->cp[0].w);
-            }
-            vkvg_matrix_transform_distance(&ctx->pushConsts.mat, &grad->cp[0].z, &grad->cp[0].w);
-            vkvg_matrix_transform_distance(&ctx->pushConsts.mat, &grad->cp[1].z, &grad->cp[0].w);
-        }
-        gradPat->offset = ctx->pSurf->gradCount * sizeof(vkvg_gradient_t);
-        uintptr_t targetAddr = (uintptr_t)vkh_buffer_get_mapped_pointer(&ctx->pSurf->uboGrad) + gradPat->offset;
-        memcpy((void*)targetAddr, grad, sizeof(vkvg_gradient_t));
-        //vkh_buffer_flush(&ctx->pSurf->uboGrad);
-
-        if (ctx->cmdStarted)
-            CmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->dev->pipelineLayout,
-                                  2, 1, &ctx->pSurf->dsGradient, 1, &(gradPat->offset));
-        ctx->pSurf->gradCount++;
         break;
     }
+    _update_pat_mat(ctx);
     ctx->pushConsts.fsq_patternType = (ctx->pushConsts.fsq_patternType & FULLSCREEN_BIT) + newPatternType;
     ctx->pushCstDirty               = true;
     if (lastPat)
@@ -1054,8 +1162,10 @@ void _release_context_ressources(VkvgContext ctx) {
     vkFreeCommandBuffers(dev, ctx->cmdPool, 2, ctx->cmdBuffers);
     vkDestroyCommandPool(dev, ctx->cmdPool, NULL);
 
-//    VkDescriptorSet dss[] = {ctx->dsFont, ctx->dsSrc, ctx->dsGrad};
-//    vkFreeDescriptorSets(dev, ctx->descriptorPool, 3, dss);
+    if (ctx->descPool != VK_NULL_HANDLE)
+        vkDestroyDescriptorPool(dev, ctx->descPool, NULL);
+    vkh_buffer_reset(&ctx->gradBuffer);
+    free(ctx->gradCache);
 
     vkh_buffer_reset(&ctx->indices);
     vkh_buffer_reset(&ctx->vertices);
@@ -2097,7 +2207,12 @@ void _draw_full_screen_quad(VkvgContext ctx, vec4* scissor) {
     _add_vertexf_unchecked(ctx, 3, -1);
     _add_vertexf_unchecked(ctx, -1, 3);
 
-    ctx->curVertOffset = ctx->vertCount;
+    _ensure_grad_uploaded(ctx);
+    if (ctx->pushCstDirty)
+        _update_push_constants(ctx);
+
+    ctx->curVertOffset     = ctx->vertCount;
+    ctx->curGradWordOffset = ctx->gradWordCount;
 
     ctx->pushConsts.fsq_patternType |= FULLSCREEN_BIT;
     CmdPushConstants(ctx->cmd, ctx->dev->pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 24, 4,
