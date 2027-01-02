@@ -382,6 +382,21 @@ void _setupPipelines(surface_class* surf) {
     pipelineCreateInfo.pDynamicState       = &dynamicState;
     pipelineCreateInfo.layout              = dev->pipelineLayout;
 
+#ifdef __APPLE__
+    VkShaderModule modStencilFrag = VK_NULL_HANDLE;
+    // KosmicKrisp omits VkDepthStencilState from its vertex-only pipeline cache key; attach a no-op FS.
+    if (dev->isKosmicKrisp) {
+#ifdef VKVG_HAS_STENCIL_FRAG
+        createInfo.pCode    = (uint32_t*)vkvg_stencil_frag_spv;
+        createInfo.codeSize = vkvg_stencil_frag_spv_len;
+        VK_CHECK_RESULT(vkCreateShaderModule(dev->vkDev, &createInfo, NULL, &modStencilFrag));
+        shaderStages[1].module = modStencilFrag;
+#endif
+        pipelineCreateInfo.stageCount    = 2;
+        blendAttachmentState.blendEnable = VK_FALSE;
+    }
+#endif
+
     VK_CHECK_RESULT(vkCreateGraphicsPipelines(dev->vkDev, dev->pipelineCache, 1, &pipelineCreateInfo, NULL,
                                               &surf->pipelinePolyFill));
 
@@ -422,6 +437,13 @@ void _setupPipelines(surface_class* surf) {
     dsStateCreateInfo.back = dsStateCreateInfo.front = clipRestoreOpState;
     VK_CHECK_RESULT(vkCreateGraphicsPipelines(dev->vkDev, dev->pipelineCache, 1, &pipelineCreateInfo, NULL,
                                               &surf->pipelineClipRestore));
+
+#ifdef __APPLE__
+    shaderStages[1].module           = modFrag;
+    blendAttachmentState.blendEnable = VK_TRUE;
+    if (modStencilFrag != VK_NULL_HANDLE)
+        vkDestroyShaderModule(dev->vkDev, modStencilFrag, NULL);
+#endif
 
     dsStateCreateInfo.back = dsStateCreateInfo.front = stencilOpState;
     blendAttachmentState.colorWriteMask              = 0xf;
@@ -610,6 +632,9 @@ uint64_t _surface_shaders_hash(void) {
 #endif
 #ifdef VKVG_WIRED_DEBUG
     h = _fnv1a_64_mix(h, wired_frag_spv, wired_frag_spv_len);
+#endif
+#ifdef VKVG_HAS_STENCIL_FRAG
+    h = _fnv1a_64_mix(h, vkvg_stencil_frag_spv, vkvg_stencil_frag_spv_len);
 #endif
     return h;
 }

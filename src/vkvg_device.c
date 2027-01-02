@@ -103,6 +103,17 @@ void _device_init(VkvgDevice dev, const vkvg_device_create_info_t* info) {
     dev->maxTexelBufferElements          = phyProps.limits.maxTexelBufferElements;
     dev->framebufferColorSampleCounts    = phyProps.limits.framebufferColorSampleCounts;
 
+#ifdef __APPLE__
+    dev->isKosmicKrisp = false;
+    if (phyProps.apiVersion >= VK_API_VERSION_1_2) {
+        VkPhysicalDeviceDriverProperties driverProps = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2      props2      = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                                                        .pNext = &driverProps};
+        vkGetPhysicalDeviceProperties2(dev->phy, &props2);
+        dev->isKosmicKrisp = (driverProps.driverID == VK_DRIVER_ID_MESA_KOSMICKRISP);
+    }
+#endif
+
     // mtx_init (&dev->gQMutex, mtx_plain);
 
     vkh_phyinfo_destroy(phyInfos);

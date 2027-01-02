@@ -91,6 +91,9 @@ typedef struct _vkvg_device_t {
     bool                holdVkhDev;       /**< vkhDevice should be destroyed */
 
     bool                deferredResolve;  /**< if true, resolve only on context destruction and set as source */
+#ifdef __APPLE__
+    bool isKosmicKrisp; /**< True when running on Mesa KosmicKrisp. */
+#endif
 
     font_cache_t*      fontCache;         /**< Store everything relative to common font caching system */
 
